@@ -392,6 +392,25 @@ async function detectKernelOrSkip(t) {
   return true;
 }
 
+
+/**
+ * 并行跑多个 L3 spec 时的自保：几套 chrome 抢内存可能把守护带崩，
+ * 表现为 BROWSER_DAEMON_DOWN / browser has been closed。这类**传输层**错误重跑一次整个场景
+ * （每次重跑都用新的壳，等价于"环境恢复后重试"），**断言失败一律照抛**，不吃真 bug。
+ */
+const SHELL_TRANSPORT_ERROR = /BROWSER_DAEMON_DOWN|browser has been closed|Target page, context or browser|无法从守护进程获取 CDP 端点|守护进程未就绪/i;
+
+async function retryOnTransport(work, attempts = 2) {
+  try {
+    return await work();
+  } catch (error) {
+    if (attempts > 1 && SHELL_TRANSPORT_ERROR.test(`${error?.code ?? ''} ${error?.message ?? ''}`)) {
+      return retryOnTransport(work, attempts - 1);
+    }
+    throw error;
+  }
+}
+
 /** 等到条件满足或超时（超时抛错，避免测试静默挂死）。 */
 async function waitFor(predicate, timeoutMs = 15000, label = '条件') {
   const deadline = Date.now() + timeoutMs;
@@ -492,6 +511,7 @@ test('--http 传输：缺少或错误 Bearer token 时返回 401', async () => {
 test.todo('两个 MCP 壳同时连着同一守护进程时，各自上下文与 cookie 互不干扰');
 test('browser_status 的 connections 计数能反映两个壳各自的连接数', async (t) => {
   if (!(await detectKernelOrSkip(t))) return;
+  await retryOnTransport(async () => {
   // 两个壳必须共用同一个 root 才会连到同一个守护进程（守护靠 root 下的状态文件被发现）。
   const root = makeRoot('mcp-browser-conn2-');
   const shellA = spawnShell({ root, tag: 'A' });
@@ -512,17 +532,19 @@ test('browser_status 的 connections 计数能反映两个壳各自的连接数'
     assert.equal(openedB.ok, true, `B 开上下文失败：${JSON.stringify(openedB)}`);
     await toolCall(shellB, 'browser_navigate', { action: 'refresh' });
 
-    const connections = await waitForConnections(shellA, 2);
+    const connections = await waitForConnections(shellA, 2, 40_000);
     assert.equal(connections, 2, '两个壳各持有一个 CDP 连接，计数应为 2');
   } finally {
     await endShell(shellA);
     await endShell(shellB);
     await stopDaemonFor(root);
   }
+  });
 });
 
 test('MCP 壳退出后守护进程的 connections 计数回落（不残留计数导致永不空闲回收）', async (t) => {
   if (!(await detectKernelOrSkip(t))) return;
+  await retryOnTransport(async () => {
   const root = makeRoot('mcp-browser-conn0-');
   const solo = spawnShell({ root, tag: 'solo' });
 
@@ -545,9 +567,10 @@ test('MCP 壳退出后守护进程的 connections 计数回落（不残留计数
   // 壳已真退出：用一个新壳读状态（browser_status 只读状态文件，不建立 CDP 连接，所以不会把自己算进去）。
   const probe = spawnShell({ root, tag: 'probe' });
   try {
-    const after = await waitForConnections(probe, 0);
+    const after = await waitForConnections(probe, 0, 40_000);
     assert.equal(after, 0, '壳退出后连接计数必须回落（否则守护永远不空闲回收）');
   } finally {
     await endShell(probe);
   }
+  });
 });

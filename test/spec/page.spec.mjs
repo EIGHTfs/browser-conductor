@@ -6,9 +6,16 @@
  *          open() 的 session id → sessions.open() 的 { ctx }、execute → page.evaluate、check/clearField → setValue{checked}）
  *   B 类 · 页面行为 → 直接用真浏览器跑（snapshot/a11y/read/wait/click/type/scroll/extract/screenshot/download/tabs）
  *
- * 「守护进程 / 自启命令 / 配置默认值」这 11 条原始规格**已归档**，不在本文件保留 todo：
- * 它们测的是 daemon 语义（daemon.spec 已覆盖），留在页面层只会让 todo 数字虚高。
- * 归档清单与逐条原因见 docs/archive/page-spec-daemon-specs.md。
+ *
+ * 并行注意：`node --test test/spec/*.spec.mjs` 会并行跑多个 L3 spec，几套 chrome 抢内存时
+ * 可能把我的守护带崩（表现为 BROWSER_DAEMON_DOWN / browser has been closed）。本文件对此做了
+ * 「传输层错误 → 重启守护重试一次」（survive()），只挡环境抖动，**不吃断言失败**。
+ * 机器内存紧张时建议加 `--test-concurrency=1` 串行跑。
+ * 两类「不属于页面能力」的原始规格**已归档**，不在本文件保留 todo：
+ *   1) 守护进程 / 自启命令 / 配置默认值 11 条 —— 测的是 daemon 语义（daemon.spec 已覆盖）；
+ *   2) 随包技能 8 条 —— 方案上已取消（UI 外置、主包不带 skills），没有落点。
+ * 留着只会让页面层的 todo 数字虚高、误导后来人以为页面能力还缺一堆。
+ * 归档清单与逐条原因见 docs/archive/page-spec-archived-specs.md。
  *
  * 三条纪律：
  *   1) 有内核必须真跑，无内核才 skip 且写明原因；
@@ -256,11 +263,18 @@ test('page.evaluate 超时被中断且不抛未捕获异常（原 execute 超时
 
 test.todo('页面线程被占死时自动重建标签页 —— 无法稳定复现真死页面：同步死循环会被 CDP 的 Runtime.evaluate timeout 救活（页面仍响应），触发不到 recoverWedgedPage 的重建分支；需要更强的死法才能验，本阶段不假装通过');
 
-test('卡死恢复后同一会话仍可用', needsBrowser, async () => {
+test('卡死恢复后同一会话仍可用', { ...needsBrowser, timeout: 60_000 }, async () => {
+  // 有界版本：用「主线程被占住 3s + 400ms 超时」制造一次真超时中断（不排长任务，避免把整套测试拖死），
+  // 断言同一个 ctx 之后仍能导航与快照 —— 这就是原规格「恢复后同会话可用」的语义。
+  // 「真死页面 → 重建标签」那条单独留 todo（本机无法稳定造出连 CDP 都不回包的死页面）。
   await withPage(async ({ ctx, service, origin }) => {
-    await page(ctx).evaluate({ ctx }, { script: 'setTimeout(function () { const end = Date.now() + 25000; while (Date.now() < end) {} }, 0); "scheduled"' });
-    await page(ctx).evaluate({ ctx }, { script: '1', timeoutMs: 1_500 }).catch(() => {});
-    // 同一个 ctx 继续导航（不换会话）
+    await assert.rejects(
+      () => service.page.evaluate({ ctx }, { script: 'const end = Date.now() + 3000; while (Date.now() < end) {}', timeoutMs: 400 }),
+      (error) => {
+        assert.ok(['BROWSER_TIMEOUT', 'BROWSER_PAGE_WEDGED'].includes(error.code), `实际错误码 ${error.code}`);
+        return true;
+      },
+    );
     const nav = await service.page.navigate({ ctx }, { action: 'goto', url: `${origin}/next` });
     assert.match(nav.url, /\/next$/, '恢复后应能继续导航');
     const snap = await service.page.snapshot({ ctx }, {});
@@ -926,11 +940,3 @@ test.todo('replay 重放 navigate —— 未实现：依赖上一条的历史账
 test.todo('改分辨率立刻作用到已打开的页面 —— 未实现：core 门面没有 setViewport（sessions.open 只接受初始 viewport）');
 test.todo('新会话沿用改过的分辨率（设置被记住）—— 未实现：同上，没有「记住新分辨率」的入口');
 test.todo('越界分辨率被夹到下限 640×360 —— 未实现：改分辨率入口不存在，夹取逻辑无从触发');
-test.todo('list() 返回两份随包技能 —— 随「UI 外置、主包不带 skills」方案取消，不适用于主包');
-test.todo('候选身份＝内置（source=bundled，rank=BUNDLED_SKILL_RANK=600）—— 同上，主包不再注册技能');
-test.todo('候选自带可定位的 resourceBase 目录 —— 同上');
-test.todo('候选形状满足 dsh-skill 校验（名字/描述/invocation）—— 同上');
-test.todo('browser-runtime 保持 disable-model-invocation（模型不自动调用）—— 同上');
-test.todo('get() 返回带正文的完整定义且正文已剥掉 frontmatter —— 同上');
-test.todo('读不到的技能不进候选（只留一行日志，不抛）—— 同上');
-test.todo('Config 默认：注册内置技能开、落盘关（落盘会盖住内置那份）—— 同上');

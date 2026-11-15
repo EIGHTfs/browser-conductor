@@ -12,7 +12,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -22,6 +22,45 @@ import { after, before, test } from 'node:test';
 import { detectKernels } from '../../lib/shared/detect-browser-kernel.mjs';
 
 const BIN = fileURLToPath(new URL('../../bin/browsersvc.mjs', import.meta.url));
+
+/**
+ * 启动前扫除：清掉历史失败留下的 `mcp-browser-restart*` 临时 root。
+ *
+ * 为什么要在测试启动前做：用例失败时 after()/finally 不一定跑（比如进程被 timeout 杀掉），
+ * 这些目录会一直堆在临时目录里。判定很保守：**状态文件里的 supervisor 已不存活才删**，
+ * 绝不碰正在运行的实例（并行的其他 spec 可能正用着）。
+ */
+function sweepStaleRestartRoots() {
+  let entries = [];
+  try {
+    entries = readdirSync(tmpdir());
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    if (!/^mcp-browser-restart/.test(name)) continue;
+    const dir = join(tmpdir(), name);
+    const statePath = join(dir, 'service.json');
+    let alive = false;
+    try {
+      const state = JSON.parse(readFileSync(statePath, 'utf8'));
+      if (Number.isInteger(state.supervisorPid)) process.kill(state.supervisorPid, 0);
+      alive = true;
+    } catch {
+      alive = false;
+    }
+    if (alive) continue;
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* 删不掉就算了，不影响测试 */
+    }
+  }
+}
+
+sweepStaleRestartRoots();
+
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** 假内核脚本：只实现 CDP 只读元数据端点，够验守护进程/代理，不需要真浏览器。 */
@@ -677,6 +716,8 @@ test('restart 前置：隔离实例可启动', async () => {
     assert.equal(started.json?.started, true);
     await runCli(['stop', `--root=${root}`]);
   } finally {
+    // 失败路径也要收干净：先停掉可能已经起来的守护进程，再删目录，否则会留 mcp-browser-restart-* 残骸
+    await runCli(['stop', `--root=${root}`]).catch(() => {});
     rmSync(root, { recursive: true, force: true });
     rmSync(kernel.dir, { recursive: true, force: true });
   }
@@ -687,10 +728,11 @@ test('restart 真的停旧起新（F23）', async () => {
   const kernel = makeFakeKernel();
   const root = newRoot('restart');
   try {
-    const started = await runCli(['start', `--root=${root}`, '--port=0', '--idle-ms=120000', `--kernel=${kernel.file}`, '--start-timeout=8000']);
+    const started = await runCli(['start', `--root=${root}`, '--port=0', `--internal-port-base=${nextPortBase()}`, '--idle-ms=120000', `--kernel=${kernel.file}`, '--start-timeout=20000']);
     assert.equal(started.code, 0);
     const tokenBefore = JSON.parse(readFileSync(join(root, 'service.json'), 'utf8')).token;
-    const restarted = await runCli(['restart', `--root=${root}`, '--port=0', '--idle-ms=120000', `--kernel=${kernel.file}`, '--start-timeout=8000']);
+    // 同上：并行跑时给足 20s，避免把资源竞争误报成「restart 失败」
+    const restarted = await runCli(['restart', `--root=${root}`, '--port=0', `--internal-port-base=${nextPortBase()}`, '--idle-ms=120000', `--kernel=${kernel.file}`, '--start-timeout=20000']);
     assert.equal(restarted.code, 0, `restart 应成功：${restarted.text.slice(0, 200)}`);
     assert.equal(restarted.json?.restarted, true);
     assert.equal(restarted.json?.stopped, true);
@@ -700,6 +742,7 @@ test('restart 真的停旧起新（F23）', async () => {
     const stopped = await runCli(['stop', `--root=${root}`]);
     assert.equal(stopped.code, 0);
   } finally {
+    await runCli(['stop', `--root=${root}`]).catch(() => {});
     rmSync(root, { recursive: true, force: true });
     rmSync(kernel.dir, { recursive: true, force: true });
   }

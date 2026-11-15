@@ -197,6 +197,7 @@ noexec 的存在意味着「探测可执行目录」是真实需求，但**不�
 
 - 写入：`observe.append(kind, entry)`；三流 `ops` / `console` / `network`；目录创建与大小走模块级缓存（每条都 mkdir/stat 属缺陷）。
 - 读取：`observe.read(kind, { lines })` **只读文件尾部窗口**；`total` 用「dev+ino+size+行数」增量计数；半行容错。
+- **`lines` 必须夹取到 `MAX_READ_LINES = 200`**：不夹取等于允许「一次把整份 4MB 日志拉进内存」，与尾部窗口设计直接相悖（这是实现阶段抓到的真缺陷，已修）。
 - 上限：ops/console 各 1MB、network 2MB；超限保留尾部一半。
 
 ## 6. 帧（本阶段临时实现，写清意图）

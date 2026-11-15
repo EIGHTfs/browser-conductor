@@ -35,5 +35,12 @@
     "spec:count": "node scripts/spec-count.mjs"
   },
   "dependencies": {},
-  "peerDependencies": {}
+  "peerDependencies": {
+    "playwright-core": ">=1.40.0"
+  },
+  "peerDependenciesMeta": {
+    "playwright-core": {
+      "optional": true
+    }
+  }
 }

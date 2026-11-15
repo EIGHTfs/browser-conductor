@@ -28,6 +28,8 @@
   "scripts": {
     "test": "node --test test/spec/*.spec.mjs",
     "test:l3": "node --test --test-concurrency=1 test/spec/*.spec.mjs",
+    "fonts:fetch": "node lib/shared/fetch-cjk-fonts.mjs",
+    "fonts:plan": "node lib/shared/fetch-cjk-fonts.mjs --langs sc,jp --dry-run",
     "test:spec": "node --test test/spec/*.spec.mjs",
     "spec:import": "node scripts/import-legacy-spec.mjs",
     "spec:count": "node scripts/spec-count.mjs"

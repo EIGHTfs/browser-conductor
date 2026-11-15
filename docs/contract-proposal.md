@@ -1,0 +1,402 @@
+# 工具契约：16 个新工具 + 旧 33 项能力映射
+
+> 状态：**契约草案，待评审**。包名 **mcp-browser**（已查重：npm 未占用、GitHub 无精确同名仓库）。
+> 配套文档：`docs/redesign-proposal.md`（架构、三块解耦与分阶段计划）。
+> 本文档只规定**对外契约**：工具名、参数 schema、返回结构、错误码、两种形态下的呈现，以及旧 33 个工具到新契约的逐条映射。
+> 同一份 `parameters`（JSON Schema）在两种形态下复用：DSH 侧作为工具 `parameters`，MCP 侧作为 `tools/list` 的 `inputSchema`。
+
+---
+
+## 一、通用约定
+
+### 1.1 工具形态（与宿主 tools 服务对齐）
+
+```js
+// 每个 lib/tools/<tool_name>/index.js
+export const description = '…';                                   // 一句话，面向模型
+export const parameters = { type: 'object', properties: { … } };  // JSON Schema
+export async function run(args, { ctx, config, log }) { … }        // 返回对象
+```
+
+注册时由入口统一包装：`execute()` 内部 `JSON.stringify(run(...))`，异常收敛成 `{ ok: false, error }`，**不让工具抛错**。
+
+### 1.2 返回结构（所有工具统一）
+
+```jsonc
+{ "ok": true,  "…": "各工具自己的负载" }
+{ "ok": false, "error": { "code": "BROWSER_NAV_FAILED", "message": "人话原因", "hint": "可选的下一步建议" } }
+```
+
+**错误码表**（稳定，可被调用方分支判断）：
+
+| code | 含义 |
+|---|---|
+| `BROWSER_DAEMON_DOWN` | 守护进程不可用且自启失败 |
+| `BROWSER_CONTEXT_UNKNOWN` | 会话/上下文 id 无效或已关闭 |
+| `BROWSER_TAB_UNKNOWN` | 标签 id 不在当前上下文 |
+| `BROWSER_TAB_LIMIT` | 标签数达上限（默认 5，可配） |
+| `BROWSER_TARGET_INVALID` | 元素定位参数不合法（`by` 缺失/`value` 空） |
+| `BROWSER_TARGET_NOT_FOUND` | 定位不到元素 |
+| `BROWSER_NAV_BLOCKED` | URL 不在 http(s) 白名单 |
+| `BROWSER_NAV_FAILED` | 导航失败（含超时） |
+| `BROWSER_TIMEOUT` | 操作超时 |
+| `BROWSER_PAGE_WEDGED` | 页面线程被占死（已尝试重建标签） |
+| `BROWSER_EVAL_FAILED` | 页面内求值抛错 |
+| `BROWSER_SAVE_BLOCKED` | 落盘路径不在允许目录内 |
+| `BROWSER_SCREENSHOT_FAILED` / `BROWSER_DOWNLOAD_FAILED` | 截图/下载失败 |
+| `BROWSER_CHALLENGE_BLOCKED` | 当前页有人机校验（不是错误，是状态；仅在该工具语义需要时返回） |
+| `BROWSER_ROUTE_NOT_FOUND` | HTTP 路由不存在（404；响应体不含任何内部路径） |
+| `BROWSER_INTERNAL` | 未分类内部错误的兜底（HTTP 500 / 工具 `ok:false`）；message 必须带可定位线索 |
+
+### 1.3 三个贯穿语义
+
+| 语义 | 规定 |
+|---|---|
+| **上下文 id** | `ctx` 级字符串，形如 `c1`、`c2`（一个上下文 = 一个隔离的 BrowserContext，cookie/localStorage 互不可见）。省略时用「最近活跃上下文」 |
+| **标签 id** | 上下文内 `t1`、`t2`。省略时用该上下文的**活动标签** |
+| **元素定位** | 统一对象 `target = { by: 'css' \| 'text' \| 'xpath', value: string, index?: number }`；`text` 的匹配规则：**精确优先 → 包含，深层优先**（这条必须与旧实现一致，否则行为漂移） |
+
+**坐标语义**：坐标系是**页面 CSS 像素**，原点为视口左上角；`browser_snapshot` / `browser_screenshot` 返回的坐标可直接喂给 `browser_click`。
+
+---
+
+## 二、16 个工具契约
+
+### 2.1 `browser_status` — 只读状态与控制面
+
+```jsonc
+parameters: {
+  type: 'object',
+  properties: {
+    action: { type: 'string', enum: ['state', 'challenge'], default: 'state' },
+    ctx:    { type: 'string', description: '上下文 id（challenge 用；省略=最近活跃）' },
+    tab:    { type: 'string', description: '标签 id（challenge 用）' }
+  }
+}
+```
+
+- `state` 返回：守护进程 pid/端口/内核版本、是否要求 token、上下文列表（各自标签数与活动标签）、空闲倒计时、`maxTabs`、下载目录、观测开关。
+- `challenge` 返回：`{ blocked: boolean, kind: 'cloudflare'|'recaptcha'|'hcaptcha'|'turnstile'|'generic'|null, markers: string[] }`。
+
+### 2.2 `browser_open` — 开上下文/开标签
+
+```jsonc
+properties: {
+  url:      { type: 'string', description: '可省略（http(s)）；省略则开空白页' },
+  ctx:      { type: 'string', description: '在已有上下文里开新标签' },
+  newTab:   { type: 'boolean', default: false },
+  viewport: { type: 'object', properties: { width: {type:'number'}, height: {type:'number'} } }
+}
+```
+
+返回：`{ ok, ctx, tab, url, title }`。首次调用会按需自启守护进程（冷启动约 3 秒）。
+
+### 2.3 `browser_navigate` — 导航与视口内移动
+
+```jsonc
+properties: {
+  action: { type: 'string', enum: ['goto','back','forward','refresh','scroll'], default: 'goto' },
+  url:    { type: 'string', description: "action=goto 时必填（仅 http/https）" },
+  ctx:    { type: 'string' },
+  tab:    { type: 'string' },
+  scroll: { type: 'object', description: 'action=scroll 时用',
+            properties: { deltaX:{type:'number'}, deltaY:{type:'number'},
+                          to:{type:'string',enum:['top','bottom']},
+                          selector:{type:'string'} } },
+  waitUntil: { type: 'string', enum: ['domcontentloaded','load','networkidle'], default: 'domcontentloaded' },
+  timeoutMs: { type: 'number', default: 30000 }
+}
+```
+
+### 2.4 `browser_wait` — 条件等待
+
+```jsonc
+properties: {
+  url:       { type: 'string', description: '等到当前 URL 等于或以它开头' },
+  selector:  { type: 'string', description: '等到该 CSS 选择器出现' },
+  loaded:    { type: 'boolean', description: '等到 document.readyState === complete' },
+  timeoutMs: { type: 'number', default: 30000 },
+  ctx: { type: 'string' }, tab: { type: 'string' }
+}
+```
+
+三个条件可同时给（全满足才返回）；都不给时等价 `loaded: true`。返回 `{ ok, ready, reason }`，超时时 `ok: false, code: 'BROWSER_TIMEOUT'` 并附未满足条件。
+
+### 2.5 `browser_snapshot` — 可交互元素（核心）
+
+```jsonc
+properties: {
+  maxElements: { type: 'number', default: 200 },
+  ctx: { type: 'string' }, tab: { type: 'string' }
+}
+```
+
+返回：`{ ok, url, title, elements: [{ ref, kind, label, selector, x, y }], truncated }`。
+`kind ∈ link|button|input|textarea|select|checkbox|radio|other`；`label` 取 aria-label/placeholder/title/value/文本，截断 120 字。
+
+### 2.6 `browser_a11y` — 无障碍树
+
+```jsonc
+properties: {
+  maxNodes: { type: 'number', default: 500 },
+  includeHidden: { type: 'boolean', default: false },
+  ctx: { type: 'string' }, tab: { type: 'string' }
+}
+```
+
+返回：`{ ok, count, nodes: [{ ref, role, name, value, states, depth, x, y }], truncated }`。
+
+### 2.7 `browser_read` — 读取页面内容（四合一）
+
+```jsonc
+properties: {
+  mode: { type: 'string', enum: ['content','markdown','extract','value'], default: 'content' },
+  format: { type: 'string', enum: ['html','txt','json'], description: 'mode=content 时用' },
+  selector: { type: 'string', description: '限定作用域（mode=content/extract 时作为容器）' },
+  maxChars: { type: 'number', default: 200000 },
+  fields: { type: 'object', description: 'mode=extract 用：字段名 → "选择器" 或 "选择器@属性"',
+            additionalProperties: { type: 'string' } },
+  target: { type: 'object', description: 'mode=value 用：读哪个控件的当前值' },
+  ctx: { type: 'string' }, tab: { type: 'string' }
+}
+```
+
+- `content` → `{ content, truncated }`；`markdown` → `{ content }`；`extract` → `{ items: Array<Record<string, string | null>> }`（容器内逐项提取，`sel@href` 取绝对地址；**每个 item 的键就是 `fields` 的键，取不到时值为 `null` 而不是省略键**）；`value` → `{ value, tag, type }`。
+- **旧 `browser_scrape` 的坑要保留为文档告警**：`selector` 必须是容器，字段选择器在其**内部**查找。
+
+### 2.8 `browser_click` — 点击
+
+```jsonc
+properties: {
+  target: { type: 'object', description: '语义定位（与 x/y 二选一）' },
+  x: { type: 'number' }, y: { type: 'number' },
+  button: { type: 'string', enum: ['left','middle','right'], default: 'left' },
+  clickCount: { type: 'number', default: 1 },
+  timeoutMs: { type: 'number', default: 30000 },
+  ctx: { type: 'string' }, tab: { type: 'string' }
+}
+```
+
+### 2.9 `browser_type` — 文本与按键
+
+```jsonc
+properties: {
+  text: { type: 'string', description: '要插入的文本（与 key 二选一）' },
+  key:  { type: 'string', description: '命名按键：Enter/Tab/Escape/Backspace/Delete/方向键/Home/End/PageUp/PageDown/Space' },
+  target: { type: 'object', description: '先聚焦该元素（省略则输入到当前焦点）' },
+  timeoutMs: { type: 'number', default: 30000 },
+  ctx: { type: 'string' }, tab: { type: 'string' }
+}
+```
+
+文本输入走「先点再逐字输入」（触发真实键盘事件序列）；`key` 走单次按下+抬起。
+
+### 2.10 `browser_set_value` — 表单写入（五合一）
+
+```jsonc
+properties: {
+  target:  { type: 'object', description: '单个控件（与 fields 二选一）' },
+  value:   { type: 'string', description: '文本值 / select 的 value 或可见文本 / 序号' },
+  checked: { type: 'boolean', description: 'checkbox/radio 的目标状态；给了就不看 value' },
+  clear:   { type: 'boolean', default: false, description: '先清空再写' },
+  fields:  { type: 'array', description: '批量填表',
+             items: { type: 'object', properties: {
+               selector:{type:'string'}, name:{type:'string'}, label:{type:'string'},
+               placeholder:{type:'string'}, value:{type:'string'}, checked:{type:'boolean'} } } },
+  submit:  { type: 'boolean', default: false, description: 'fields 全部写完后提交所在表单' },
+  ctx: { type: 'string' }, tab: { type: 'string' }
+}
+```
+
+写值走**原生 setter + input/change 事件**（React/Vue 受控组件才生效）。
+
+### 2.11 `browser_eval` — 页面内求值
+
+```jsonc
+properties: {
+  script: { type: 'string', description: '表达式或语句（语句取完成值）；可用 arguments[n] 取 args' },
+  args:   { type: 'array', items: {} },
+  timeoutMs: { type: 'number', default: 30000 },
+  ctx: { type: 'string' }, tab: { type: 'string' }
+}
+```
+
+返回：`{ ok, value }`；页面抛错时 `{ ok: false, error: { code: 'BROWSER_EVAL_FAILED', message } }`（**不抛**）。
+实现约束：走 CDP `Runtime.evaluate`（原生通道），不做 JS `eval`；超时先发 `Runtime.terminateExecution`。
+
+### 2.12 `browser_tabs` — 上下文内标签管理
+
+```jsonc
+properties: {
+  action: { type: 'string', enum: ['list','switch','close','reset','reset_context'], default: 'list' },
+  tab: { type: 'string', description: 'action=switch/close 时必填' },
+  ctx: { type: 'string' }
+}
+```
+
+- `list` → `{ tabs: [{ id, url, title, active }] }`
+- `reset` → 关掉该上下文所有标签，开一个空白页（保留上下文与登录态）
+- `reset_context` → 关掉整个上下文（cookie 一起丢），下次调用重建
+
+### 2.13 `browser_screenshot` — 截图
+
+```jsonc
+properties: {
+  format: { type: 'string', enum: ['png','jpeg'], default: 'png' },
+  fullPage: { type: 'boolean', default: false },
+  maxWidth: { type: 'number' }, maxHeight: { type: 'number' },
+  savePath: { type: 'string', description: '绝对路径；必须落在配置的下载目录内' },
+  ctx: { type: 'string' }, tab: { type: 'string' }
+}
+```
+
+不给 `savePath` 时返回内联图：`{ ok, format: 'png'|'jpeg', mimeType, width, height, data: <base64> }`；给了则返回 `{ ok, path, bytes, format, width, height }`。**拒绝覆盖已存在文件**。字段以 `docs/internal-api.md` §2.3 为准。
+
+### 2.14 `browser_download` — 下载
+
+```jsonc
+properties: {
+  url: { type: 'string' },
+  savePath: { type: 'string', description: '绝对路径；必须落在下载目录内；不覆盖已有文件' },
+  ctx: { type: 'string' }
+}
+```
+
+保留上下文 cookie 与登录态；返回 `{ path, bytes, contentType }`。
+
+### 2.15 `browser_observe` — 观测与回放
+
+```jsonc
+properties: {
+  action: { type: 'string', enum: ['logs','history','replay','clear'], default: 'logs' },
+  kind:   { type: 'string', enum: ['ops','console','network'], description: 'action=logs/clear 用' },
+  lines:  { type: 'number', default: 40 },
+  keep:   { type: 'number', description: 'action=clear 时保留尾部条数（0=清空）' },
+  seq:    { type: 'number', description: 'action=replay 时必填（历史序号）' },
+  ctx: { type: 'string' }
+}
+```
+
+- `logs` → `{ total, entries }`（尾部读，含 `total` 全量计数）
+- `history` → `{ entries }`（当前上下文操作账本，含耗时与成败）
+- `replay` → 按历史序号重放，仅 allowlist 动作（navigate/eval/click/type），其它报 `BROWSER_TARGET_INVALID`
+- `clear` → `{ cleared, kept }`
+
+### 2.16 `browser_auth` — 登录态存取
+
+```jsonc
+properties: {
+  action: { type: 'string', enum: ['export','import'], default: 'export' },
+  path:   { type: 'string', description: '绝对路径（0600）；省略则用配置的默认位置' },
+  url:    { type: 'string', description: 'action=import 时只注入匹配该 URL 的 cookie' },
+  ctx: { type: 'string' }
+}
+```
+
+导出格式：`{ exportedAt, cookies: [...] }`（不含 header/请求体）。导入到**新建上下文**，避免污染现有会话。
+
+---
+
+## 三、旧 33 项 → 新 16 工具映射
+
+| 旧工具 | 新落点 | 映射说明 |
+|---|---|---|
+| `browser_open` | `browser_open` | 同名保留；新增 `newTab` / `viewport` |
+| `browser_wait` | `browser_wait` | 条件不变（url / selector / loaded） |
+| `browser_back` / `browser_forward` | `browser_navigate{action:'back'\|'forward'}` | 合并 |
+| `browser_refresh` | `browser_navigate{action:'refresh'}` | 合并 |
+| `browser_scroll` | `browser_navigate{action:'scroll'}` | 合并（保留 deltaX/deltaY/to/selector 四种形态） |
+| `browser_challenge` | `browser_status{action:'challenge'}` | 合并（它是状态查询而非动作） |
+| `browser_snapshot` | `browser_snapshot` | 同名保留 |
+| `browser_a11y` | `browser_a11y` | 同名保留 |
+| `browser_content` | `browser_read{mode:'content'\|'markdown'}` | 合并（`format` 选 html/txt/json，markdown 单独 mode） |
+| `browser_scrape` | `browser_read{mode:'extract', fields}` | 合并；保留「item 必须是容器」的语义告警 |
+| `browser_get_value` | `browser_read{mode:'value', target}` | 合并（读语义归 read） |
+| `browser_screenshot` | `browser_screenshot` | 同名保留 |
+| `browser_click` | `browser_click` | 同名保留（+ clickCount / button） |
+| `browser_type` | `browser_type{text}` | 同名保留 |
+| `browser_key` | `browser_type{key}` | 合并 |
+| `browser_set_value` | `browser_set_value{value}` | 同名保留 |
+| `browser_fill` | `browser_set_value{fields[]}` | 合并（含 submit） |
+| `browser_check` | `browser_set_value{checked}` | 合并（`checked:false` 即取消勾选） |
+| `browser_select` | `browser_set_value{value}` | 合并（value 或可见文本或序号） |
+| `browser_clear` | `browser_set_value{clear:true}` | 合并（清空输入框）；取消勾选走 `checked:false` |
+| `browser_execute` | `browser_eval` | 改名（语义不变：表达式或语句 + args） |
+| `browser_list_tabs` | `browser_tabs{action:'list'}` | 合并 |
+| `browser_switch_tab` | `browser_tabs{action:'switch', tab}` | 合并 |
+| `browser_close_tab` | `browser_tabs{action:'close', tab}` | 合并 |
+| `browser_reset` | `browser_tabs{action:'reset'}` | 合并（关全部标签，留空白页） |
+| `browser_session` | `browser_status{action:'state'}` | 合并（上下文与标签清单在 state 里） |
+| `browser_reset_session` | `browser_tabs{action:'reset_context'}` | 合并 |
+| `browser_download` | `browser_download` | 同名保留 |
+| `browser_auth` | `browser_auth` | 同名保留 |
+| `browser_history` | `browser_observe{action:'history'}` | 合并 |
+| `browser_replay` | `browser_observe{action:'replay', seq}` | 合并 |
+| `browser_restrict` | **降级为插件配置** | 软护栏不进工具面：由配置项 `allowedActions` 控制（默认全开），理由见下 |
+| （新增） | `browser_observe{action:'logs'\|'clear'}` | 旧实现里观测只有 CLI 面，现在提到工具面，模型可直接读日志排查 |
+
+**为什么把 `browser_restrict` 降级为配置**：它是「限制自己的权限」这类配置性状态，作为工具调用会出现「先放开再收紧」的竞态（会话间互相踩），而配置项是上下文级的、可审计。若评审认为需要运行时切换，再单独恢复成工具。
+
+**明确的损失清单（不掩饰）**：
+
+1. `browser_check` / `browser_select` / `browser_clear` 作为独立工具消失，语义并入 `set_value`——调用方需要改参数形态（`{target, value}` / `{target, checked}` / `{target, clear}`）。
+2. `browser_content` 的 `format: 'json'`（把页面元素转 JSON）与 `browser_read{mode:'content', format:'json'}` 保持等价，但 `browser_scrape` 的 `item` 语义并入 `selector`，**名称变了**。
+3. `browser_session` 的返回结构（旧：`{id, tabs}`）现在合并进 `browser_status.state` 的 `contexts[]`，字段路径不同。
+
+---
+
+## 四、两种形态下的呈现
+
+### 4.1 HTTP 面（人侧与外部脚本，`/api/v1/*`）
+
+UI 不进主包，所有给人看的呈现都经 HTTP 暴露；报文就是工具返回的那个对象（**同一份结构，不另造一套**）：
+
+| 场景 | 形状 |
+|---|---|
+| 普通请求 | `200` + JSON（与对应工具返回体一致） |
+| 截图帧 | `200` + `image/png` 或 `image/jpeg`，帧元信息在响应头（`x-frame-seq` / `x-frame-w` / `x-frame-h`）；无新帧回 `204` |
+| 参数不合法 | `400` + `{ ok:false, error:{ code, message } }` |
+| 认证失败 / 非回环 | `401` / `403` |
+| 路由不存在 | `404`（响应体不含任何内部路径） |
+
+**关于 `x-frame-seq` 的语义（定死）**：它是**内容版本号**——画面内容变化才递增，未变化时重复请求不会让它变大（因此 `?since=` 长轮询能正确区分「有新画面」与「画面没变」）。当前实现是「抓单帧 + 内容指纹」；阶段 3 换成 CDP `Page.startScreencast` 的真帧流后，这个语义不变，调用方无需改动。
+
+**不提供 `output.render`**：那是宿主工具行的展示层，属 DSH 专用。主包只回 JSON，UI 自己决定怎么画。
+
+### 4.2 MCP 壳（`content` 数组）
+
+MCP 没有 `render` 概念，`tools/call` 只返回 content 数组，映射规则：
+
+| 工具返回 | MCP content |
+|---|---|
+| 任意 `{ ok: true, … }` | `[{ type: 'text', text: JSON.stringify(payload) }]` —— 结构化文本，任何客户端都能读 |
+| `browser_screenshot`（未给 `savePath`） | `[{ type: 'image', data: <base64>, mimeType: 'image/png' \| 'image/jpeg' }]` |
+| `browser_screenshot`（给了 `savePath`） | `[{ type: 'text', text: JSON.stringify({ ok, path, bytes }) }]` |
+| 任意 `{ ok: false, error }` | `{ content: [{ type: 'text', text: JSON.stringify({ code, message, hint }) }], isError: true }` |
+| `browser_observe{action:'logs'}` | 文本里给紧凑表格（每条一行），不做 markdown 表格（客户端渲染差异大） |
+
+**不做的事**：不提供 MCP `prompts` / `resources`（各家客户端支持度不一），技能与用法写在 `docs/` 与 README；不使用 `notifications/progress` 之外的扩展能力。
+
+### 4.3 同一份工具名，两种命名空间
+
+| 形态 | 工具在客户端看到的名称 | 说明 |
+|---|---|---|
+| DSH 插件 | `browser_status` … （16 个，与 `lib/tools/<name>` 一致） | DSH 工具面是扁平的，保留 `browser_` 前缀避免与其它插件撞名 |
+| MCP server | 同名（`browser_status` …） | MCP 客户端通常按 server 分组显示；保留前缀可避免多 server 并存时的歧义 |
+
+---
+
+## 五、迁移与兼容
+
+1. **不提供旧名 shim**。旧名与新名并存会让两套语义长期共存（同一能力两个参数形态），改起来更贵。
+2. 迁移助手：阶段 3 输出一张 `旧调用 → 新调用` 对照（含 3 个真实例子的改写前后），供已有技能/脚本替换。
+3. `skills/browser` 随新包重写：工具名、参数形态、以及「`item` 必须是容器」这类坑都要更新；旧技能不随包发布，避免两套说法并存。
+
+---
+
+## 六、待评审确认项
+
+1. `browser_restrict` 降级为配置，是否接受？
+2. `browser_read` 四合一（content/markdown/extract/value）是否过宽——它承担了「读正文 / 读结构化列表 / 读控件值」三件事，也可以拆成 `browser_read` + `browser_extract`。
+3. `browser_observe` 把 CLI 观测面提进工具面，是否与你的使用习惯冲突（模型读日志会更方便，但工具数变多）。
+4. 是否保留 `browser_eval` 名字（旧名 `browser_execute`；改名理由是与「执行动作」区分，若你更习惯旧名则沿用）。

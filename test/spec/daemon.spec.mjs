@@ -17,7 +17,7 @@ import net from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { test } from 'node:test';
+import { after, before, test } from 'node:test';
 
 import { detectKernels } from '../../lib/shared/detect-browser-kernel.mjs';
 
@@ -759,30 +759,50 @@ async function startOriginPage() {
 }
 
 /**
- * 起一个真内核实例（service 层）并交给用例用；结束时关上下文、停守护进程、删临时 root。
- * 每个用例各自一份，避免相互污染 cookie/端口。
+ * L3 共享实例：整组 L3 用例共用一个守护进程（每用例各开自己的上下文）。
+ *
+ * 为什么不是每用例一份：7 个用例各拉一个 chrome 会把本机压到偶发
+ * `browser.newContext: ... has been closed`（把测试基建问题伪装成产品 bug）。真实服务
+ * 就是一个守护进程 + 多上下文，共用不削弱任何断言。
  */
-async function withRealService(run) {
-  const { mkdtempSync, rmSync } = await import('node:fs');
+const L3_STATE = { service: null, origin: null, root: null, server: null };
+
+before(async () => {
+  if (L3_SKIP) return;
+  const { mkdtempSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
-  const { join } = await import('node:path');
   const { createService } = await import('../../lib/core/index.js');
   const { resolveConfig } = await import('../../lib/core/config.mjs');
-  const { server, origin } = await startOriginPage();
-  const root = mkdtempSync(join(tmpdir(), 'mcpb-iso-'));
-  const service = await createService({
-    config: resolveConfig({ root, kernel: L3_KERNEL.path, port: 0, idleMs: 600_000, startTimeoutMs: 30_000 }, process.env),
+  const started = await startOriginPage();
+  L3_STATE.server = started.server;
+  L3_STATE.origin = started.origin;
+  L3_STATE.root = mkdtempSync(join(tmpdir(), 'mcpb-iso-'));
+  // idleMs 设短：测试进程被外部杀掉时 after() 跑不掉，守护进程也该在 1 分钟内自清
+  L3_STATE.service = await createService({
+    config: resolveConfig({ root: L3_STATE.root, kernel: L3_KERNEL.path, port: 0, idleMs: 60_000, startTimeoutMs: 30_000 }, process.env),
   });
+  await L3_STATE.service.daemon.ensure();
+});
+
+after(async () => {
+  if (!L3_STATE.service) return;
+  for (const item of L3_STATE.service.sessions.list()) await L3_STATE.service.sessions.close(item.ctx).catch(() => {});
+  await L3_STATE.service.daemon.stop().catch(() => {});
+  await L3_STATE.service.close().catch(() => {});
+  L3_STATE.server?.close();
+  if (L3_STATE.root) rmSync(L3_STATE.root, { recursive: true, force: true });
+});
+
+/** 跑一个用例体；结束后只关掉本用例新开的上下文（不动共享守护进程）。 */
+async function withRealService(run) {
+  const service = L3_STATE.service;
+  const beforeCtxs = new Set(service.sessions.list().map((item) => item.ctx));
   try {
-    await run({ service, origin });
+    return await run({ service, origin: L3_STATE.origin, root: L3_STATE.root });
   } finally {
     for (const item of service.sessions.list()) {
-      await service.sessions.close(item.ctx).catch(() => {});
+      if (!beforeCtxs.has(item.ctx)) await service.sessions.close(item.ctx).catch(() => {});
     }
-    await service.daemon.stop().catch(() => {});
-    await service.close().catch(() => {});
-    server.close();
-    rmSync(root, { recursive: true, force: true });
   }
 }
 
@@ -875,3 +895,53 @@ test('隔离上下文测试', { skip: L3_SKIP || undefined }, async () => {
   });
 });
 test.todo('stop 身份校验（仅 linux 有 /proc）');   // 来源: verify-daemon.mjs:L405 —— 非 linux 分支，本机是 linux
+
+test('并发 open 各自拿到独立上下文（不串号）', { skip: L3_SKIP || undefined }, async () => {
+  // 并发 4 个 open：曾经因为 id 在 await 之后才取，四个调用全返回同一个 ctx（[c4,c4,c4,c4]）
+  await withRealService(async ({ service, origin }) => {
+    const opened = await Promise.all([1, 2, 3, 4].map(() => service.sessions.open({})));
+    const ids = opened.map((item) => item.ctx);
+    assert.equal(new Set(ids).size, 4, `4 个并发 open 必须拿到 4 个不同 ctx，实际：${JSON.stringify(ids)}`);
+    assert.equal(service.sessions.list().length, 4, '上下文表里也必须有 4 条');
+    // 每个上下文都应能独立导航（证明不是同一个底层 context 被复用）
+    await Promise.all(ids.map((ctx, index) => service.page.navigate({ ctx }, { action: 'goto', url: `${origin}/p${index}` })));
+    const titles = await Promise.all(ids.map((ctx) => service.page.evaluate({ ctx }, { script: 'return location.pathname;' })));
+    assert.deepEqual(titles.map((item) => item.value), ['/p0', '/p1', '/p2', '/p3']);
+  });
+});
+
+test('守护进程重启后旧 ctx 自动重建（F22 不复发）', { skip: L3_SKIP || undefined }, async () => {
+  await withRealService(async ({ service, origin, root }) => {
+    const ctx = await openAt(service, origin, '/before');
+    const before = JSON.parse(readFileSync(join(root, 'service.json'), 'utf8'));
+    // 杀掉内核，守护进程会按崩溃预算重启一个新内核（CDP 连接随之断开）
+    process.kill(before.browserPid, 'SIGKILL');
+    const deadline = Date.now() + 40_000;
+    let restarted = false;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const current = JSON.parse(readFileSync(join(root, 'service.json'), 'utf8'));
+      if (current.browserPid && current.browserPid !== before.browserPid) {
+        restarted = true;
+        break;
+      }
+    }
+    assert.ok(restarted, '内核应在 40s 内被重启');
+    // 同一个 ctx 继续用：必要时按快照重建上下文与标签
+    const navigated = await service.page.navigate({ ctx }, { action: 'goto', url: `${origin}/after` });
+    assert.match(navigated.url, /\/after$/, `旧 ctx 应能继续导航，实际：${navigated.url}`);
+  });
+});
+
+test('sessions.close 幂等：重复关闭不报错', { skip: L3_SKIP || undefined }, async () => {
+  await withRealService(async ({ service, origin }) => {
+    const ctx = await openAt(service, origin, '/close-me');
+    const first = await service.sessions.close(ctx);
+    assert.equal(first.closed, true, '第一次关应真的关掉');
+    const second = await service.sessions.close(ctx);
+    assert.equal(second.closed, false, '第二次关应返回 closed:false（幂等成功）');
+    assert.equal(second.ctx, ctx);
+    // 从未存在过的 ctx 仍然要报错，不能被幂等"吃掉"
+    await assert.rejects(() => service.sessions.close('c9999'), (error) => error.code === 'BROWSER_CONTEXT_UNKNOWN');
+  });
+});

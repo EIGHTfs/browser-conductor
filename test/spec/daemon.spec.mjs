@@ -20,6 +20,8 @@ import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 
 import { detectKernels } from '../../lib/shared/detect-browser-kernel.mjs';
+import { readEntries } from '../../lib/core/observe/index.mjs';
+import { DEFAULT_CLICK_TIMEOUT_MS } from '../../lib/core/page/interact.mjs';
 
 const BIN = fileURLToPath(new URL('../../bin/browsersvc.mjs', import.meta.url));
 
@@ -795,7 +797,7 @@ async function startOriginPage() {
   const http = await import('node:http');
   const server = http.createServer((req, res) => {
     res.setHeader('content-type', 'text/html; charset=utf-8');
-    res.end(`<!doctype html><title>iso${req.url}</title><h1>ok</h1>`);
+    res.end(`<!doctype html><title>iso${req.url}</title><h1>ok</h1><input id="i" placeholder="input"><button id="b">B</button>`);
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   return { server, origin: `http://127.0.0.1:${server.address().port}` };
@@ -986,5 +988,166 @@ test('sessions.close 幂等：重复关闭不报错', { skip: L3_SKIP || undefin
     assert.equal(second.ctx, ctx);
     // 从未存在过的 ctx 仍然要报错，不能被幂等"吃掉"
     await assert.rejects(() => service.sessions.close('c9999'), (error) => error.code === 'BROWSER_CONTEXT_UNKNOWN');
+  });
+});
+
+// ── 守护生命周期可见性（诊断反馈：能事后推断，不能当场分辨） ────────────────
+
+test('守护启动/停止写 ops 事件（action=daemon，字段齐全）', async () => {
+  // 断言先写：start/stop 必须各留一条可事后追溯的 ops 记录
+  const kernel = makeFakeKernel();
+  const root = newRoot('daemon-events');
+  try {
+    const started = await runCli(['start', `--root=${root}`, '--port=0', `--internal-port-base=${nextPortBase()}`, '--idle-ms=120000', `--kernel=${kernel.file}`, '--start-timeout=20000']);
+    assert.equal(started.code, 0, `启动失败：${started.text.slice(0, 200)}`);
+    const afterStart = readEntries('ops', { root, lines: 50 }).entries.filter((entry) => entry.action === 'daemon');
+    const startedEvent = afterStart.find((entry) => entry.event === 'started');
+    assert.ok(startedEvent, `ops 里应有 daemon/started 事件，实际：${JSON.stringify(afterStart)}`);
+    assert.equal(typeof startedEvent.pid, 'number', 'started 事件必须带守护 pid');
+    assert.equal(typeof startedEvent.reason, 'string', 'started 事件必须带 reason');
+    assert.equal(typeof startedEvent.at, 'number', 'started 事件必须带时间戳');
+
+    const stopped = await runCli(['stop', `--root=${root}`]);
+    assert.equal(stopped.code, 0);
+    const all = readEntries('ops', { root, lines: 50 }).entries.filter((entry) => entry.action === 'daemon');
+    // 停止会留两条 stopped：守护自身收到信号（signal:SIGTERM）+ 门面登记的 manual-stop。
+    // 这里断言「有 manual-stop 这条」，因为调用方关心的是"是谁主动停的"。
+    const stoppedEvent = all.find((entry) => entry.event === 'stopped' && entry.reason === 'manual-stop');
+    assert.ok(stoppedEvent, `ops 里应有 reason=manual-stop 的 stopped 事件，实际：${JSON.stringify(all)}`);
+    assert.equal(typeof stoppedEvent.pid, 'number', 'manual-stop 事件也要带 pid');
+  } finally {
+    await runCli(['stop', `--root=${root}`]).catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+    rmSync(kernel.dir, { recursive: true, force: true });
+  }
+});
+
+test('daemon.status() 暴露 restartCount / lastRestartAt / lastRestartReason', async () => {
+  // 断言先写：调用方要能"当场"判断是否刚重启，而不是先存 startedAt 再比
+  const kernel = makeFakeKernel();
+  const root = newRoot('restart-fields');
+  const base = nextPortBase();
+  try {
+    const started = await runCli(['start', `--root=${root}`, '--port=0', `--internal-port-base=${base}`, '--idle-ms=120000', `--kernel=${kernel.file}`, '--start-timeout=20000']);
+    assert.equal(started.code, 0, `启动失败：${started.text.slice(0, 200)}`);
+    const fresh = await runCli(['status', `--root=${root}`]);
+    assert.equal(fresh.json?.restartCount, 0, `刚启动时 restartCount 应为 0，实际 ${fresh.json?.restartCount}`);
+    assert.equal(fresh.json?.lastRestartAt, null, '刚启动时 lastRestartAt 应为 null');
+    assert.equal(fresh.json?.lastRestartReason, null, '刚启动时 lastRestartReason 应为 null');
+
+    // 杀掉内核 → 守护按预算重启 → 三个字段都要反映出来
+    const stateFile = join(root, 'service.json');
+    const before = JSON.parse(readFileSync(stateFile, 'utf8'));
+    process.kill(before.browserPid, 'SIGKILL');
+    const deadline = Date.now() + 40_000;
+    let after = null;
+    while (Date.now() < deadline) {
+      await sleep(300);
+      const status = await runCli(['status', `--root=${root}`]);
+      if (status.json?.restartCount >= 1 && status.json?.lastRestartAt) {
+        after = status.json;
+        break;
+      }
+    }
+    assert.ok(after, '内核被杀后 status 应报出 restartCount >= 1');
+    assert.match(String(after.lastRestartReason), /crash|restart/i, `lastRestartReason 应说明原因，实际 ${after.lastRestartReason}`);
+    assert.ok(!Number.isNaN(Date.parse(after.lastRestartAt)), 'lastRestartAt 应是可解析的 ISO 时间');
+  } finally {
+    await runCli(['stop', `--root=${root}`]).catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+    rmSync(kernel.dir, { recursive: true, force: true });
+  }
+});
+
+test('ops 条目带 client 标识（且不泄漏本机路径）', { skip: L3_SKIP || undefined }, async () => {
+  // 断言先写：多客户端场景要能分辨"是不是我这条"
+  await withRealService(async ({ service, origin, root }) => {
+    const ctx = await openAt(service, origin, '/client');
+    assert.ok(ctx);
+    const entries = readEntries('ops', { root, lines: 50 }).entries.filter((entry) => entry.action !== 'daemon');
+    assert.ok(entries.length > 0, 'navigate 之后应有 ops 记录');
+    for (const entry of entries) {
+      assert.equal(typeof entry.client, 'string', `每条 ops 都要带 client，缺的是：${JSON.stringify(entry)}`);
+      assert.match(entry.client, /^[a-z0-9_-]+#[0-9a-z]{4,8}$/i, `client 形态应为 server#短id，实际 ${entry.client}`);
+      assert.ok(!entry.client.includes('/'), `client 不应含路径：${entry.client}`);
+    }
+  });
+});
+
+test('click 默认超时 10s（原 30s）', () => {
+  // 断言先写：点错选择器不该干等半分钟
+  assert.equal(DEFAULT_CLICK_TIMEOUT_MS, 10_000);
+});
+
+test('click 找不到元素时报错带现场（url + 可交互元素数）', { skip: L3_SKIP || undefined }, async () => {
+  // 断言先写：报错要给现场，而不是只回一句超时
+  await withRealService(async ({ service, origin }) => {
+    const ctx = await openAt(service, origin, '/scene');
+    await assert.rejects(
+      () => service.page.click({ ctx }, { target: { by: 'css', value: '#no-such-button' }, timeoutMs: 3_000 }),
+      (error) => {
+        assert.equal(error.code, 'BROWSER_TARGET_NOT_FOUND', `错误码应为 TARGET_NOT_FOUND，实际 ${error.code}`);
+        assert.ok(error.context, '报错必须带 context 现场');
+        assert.equal(typeof error.context.url, 'string', 'context 要带当前 url');
+        assert.equal(typeof error.context.interactiveCount, 'number', 'context 要带可交互元素数量');
+        assert.ok(error.context.interactiveCount > 0, `测试页应找出可交互元素，实际 ${error.context.interactiveCount}`);
+        return true;
+      },
+    );
+  });
+});
+
+test('tabs switch 返回切换后的 url/title/active', { skip: L3_SKIP || undefined }, async () => {
+  // 断言先写：切成功了却什么都不回，调用方无从判断
+  await withRealService(async ({ service, origin }) => {
+    const ctx = await openAt(service, origin, '/first');
+    const opened = await service.tabs.open(ctx);
+    await service.page.navigate({ ctx, tab: opened.tab }, { action: 'goto', url: `${origin}/second` });
+    // 切回第一个标签
+    const tabs = await service.tabs.list(ctx);
+    const firstTab = tabs.find((item) => item.tab !== opened.tab);
+    assert.ok(firstTab, '应有第一个标签');
+    const switched = await service.tabs.switch(ctx, firstTab.tab);
+    assert.equal(switched.tab, firstTab.tab);
+    assert.ok(switched.url, `switch 应返回 url，实际 ${JSON.stringify(switched)}`);
+    assert.ok(switched.url.endsWith('/first'), `url 应是目标标签的地址，实际 ${switched.url}`);
+    assert.equal(typeof switched.title, 'string');
+    assert.equal(switched.active, true);
+  });
+});
+
+test('ops 条目结构化：setValue 不丢值、click 记坐标、tab 不为 null', { skip: L3_SKIP || undefined }, async () => {
+  // 来源：外部实测反馈（result 退化成键名列表、tab 常为 null）
+  await withRealService(async ({ service, origin, root }) => {
+    const ctx = await openAt(service, origin, '/ledger');
+    await service.page.setValue({ ctx }, { target: { by: 'css', value: '#i' }, value: 'aijier' });
+    await service.page.click({ ctx }, { target: { by: 'css', value: '#i' }, x: 1054, y: 24 });
+    await service.page.evaluate({ ctx }, { script: 'return 1;' });
+
+    const entries = readEntries('ops', { root, lines: 50 }).entries.filter((entry) => entry.action !== 'daemon');
+    // 共享守护意味着 ops 里还有前面用例的记录：取「成功的最后一条」，避免误取别人的条目
+    const lastOk = (action) => entries.filter((entry) => entry.action === action && entry.ok).at(-1);
+    const setValue = lastOk('setValue');
+    const click = lastOk('click');
+    const evaluate = lastOk('evaluate');
+
+    assert.ok(setValue, '应有 setValue 记录');
+    assert.equal(typeof setValue.seq, 'number', '每条都要有 seq');
+    assert.equal(typeof setValue.client, 'string', '每条都要有 client');
+    assert.ok(setValue.input && typeof setValue.input === 'object', 'setValue 必须记结构化 input');
+    assert.equal(setValue.input.valuePrefix, 'aijier', `input 必须包含写入值的可辨识前缀，实际 ${JSON.stringify(setValue.input)}`);
+    assert.equal(setValue.input.valueLength, 6);
+    assert.ok(setValue.result && typeof setValue.result === 'object', 'result 必须是结构化对象，不能只有键名');
+    assert.equal(setValue.result.method, 'input');
+    assert.ok(setValue.tab, `tab 不能为 null（多标签下无法判断打在哪个标签），实际 ${JSON.stringify(setValue.tab)}`);
+    assert.match(String(setValue.tab), /^t\d+$/, `tab 应是标签 id，实际 ${setValue.tab}`);
+
+    assert.ok(click, '应有 click 记录');
+    assert.equal(click.input.x, 1054, 'click 必须记坐标 x');
+    assert.equal(click.input.y, 24, 'click 必须记坐标 y');
+    assert.equal(click.result.clicked, true, 'click 的 result 必须带实际结果');
+
+    assert.ok(evaluate, '应有 evaluate 记录');
+    assert.ok(evaluate.tab, `evaluate 也要带 tab，实际 ${JSON.stringify(evaluate.tab)}`);
   });
 });

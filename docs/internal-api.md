@@ -59,7 +59,7 @@ export async function createService({ config, log })   // 幂等：重复调用�
   sessions:{ open({ viewport? }), close(ctxId), list(), get(ctxId) },
   tabs:    { list(ctxId), open(ctxId), switch(ctxId, tabId), close(ctxId, tabId), reset(ctxId) },
   page:    { navigate, snapshot, a11y, read, click, type, setValue, eval, wait, challenge, input, screenshot, download },
-  observe: { append(kind, entry), read(kind, { lines }), clear(kind, { keep }) },
+  observe: { append(kind, entry), read(kind, { lines, beforeSeq, ctx, client }), entry(kind, seq), clear(kind, { keep }) },
   auth:    { exportCookies(ctxId, { path }), importCookies({ path, ctxId, url }) },
   config:  { snapshot() },          // 生效配置的只读快照（见 §2.3），协议层 /state 用它补配置类字段
   close()
@@ -208,7 +208,9 @@ noexec 的存在意味着「探测可执行目录」是真实需求，但**不�
   - `tab` 填**实际生效的活动标签**，不是入参回显
   - `result` **不允许只有键名列表**（实测踩过：`setValue` 记成 `"method,value,tag,type"`、`click` 记成 `"clicked,by,x,y"`，值与坐标全丢，事后无法复现操作）
   - 守护生命周期用 `action: 'daemon'` + `{ event: started|stopped|crashed|restarted, pid, reason }`
-- 读取：`observe.read(kind, { lines, beforeSeq })` **tail 语义**（最新 N 条）+ `beforeSeq` 向前翻页；`total` 用「dev+ino+size+行数」增量计数；半行容错；按 `seq` 升序稳定排序。
+- 读取：`observe.read(kind, { lines, beforeSeq, ctx, client })` **tail 语义**（最新 N 条）+ `beforeSeq` 向前翻页 + `ctx`/`client` 过滤（可组合）；`total` 用「dev+ino+size+行数」增量计数；半行容错；按 `seq` 升序稳定排序。
+- **`observe.entry(kind, seq)`**：按序号取单条**完整内容**，用于绕过列表级截断（`truncated`/`fullLength` 只标出"截过"，要看全文走这条）；工具层 `browser_observe{action:'entry', seq}` 直接调它，不需要 import observe 模块。
+- 截断分两级：**读取级**（单串 >160 字、数组 >10 项 → `truncated: true` + `fullLength`）与**落盘级**（单条 >16KB 按字段裁剪 → `storedCapped: true`）。前者可被 `entry()` 绕过，后者不可——落盘时就已裁掉了。
 - **`lines` 必须夹取到 `MAX_READ_LINES = 200`**：不夹取等于允许「一次把整份 4MB 日志拉进内存」，与尾部窗口设计直接相悖（这是实现阶段抓到的真缺陷，已修）。
 - 上限：ops/console 各 1MB、network 2MB；超限保留尾部一半。
 

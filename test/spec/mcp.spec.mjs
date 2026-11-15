@@ -241,6 +241,121 @@ test('耗时工具（browser_wait）在支持 progress 的客户端上推送通�
   assert.equal(fastTool.filter((frame) => frame.method === 'notifications/progress').length, 0, '快工具不该发进度通知');
 });
 
+// ── browser_open 的可选 brief（页面概要） ──
+
+/**
+ * brief 专用的假能力层：一页 3 个标题 + 3 个可交互元素 + 正文里塞了本机临时路径。
+ * 为什么单独造一份：共享 fakeService 的 snapshot/a11y 是"最小可用"值，用来断言概要真值会失真。
+ */
+function fakeBriefService({ failA11y = false, snapshotTruncated = false } = {}) {
+  const calls = [];
+  const headings = ['标题一', '标题二', '标题三', '标题四'];
+  const body = `本页正文开始 ${sandboxRoot}/downloads/x.png 后面还有很多字`;
+  const service = {
+    daemon: { async status() { return { running: true, pid: 1, token: 'tok', idleMs: 1000, maxTabs: 5, connections: 0 }; }, async ensure() { return {}; }, async stop() { return true; } },
+    sessions: { async open() { return { ctx: 'c1' }; }, async list() { return []; }, async close() { return { ctx: 'c1', closed: true }; }, async get() { return null; } },
+    tabs: { async open() { return { ctx: 'c1', tab: 't1' }; }, async list() { return [{ tab: 't1', url: 'about:blank', title: '', active: true }]; } },
+    page: {
+      async navigate(ctxRef, params) { return { url: params.url ?? 'about:blank', title: 'T' }; },
+      async snapshot() {
+        calls.push(['snapshot']);
+        return { url: 'https://a.test/', title: 'T', elements: [{ ref: 'e1' }, { ref: 'e2' }, { ref: 'e3' }], truncated: snapshotTruncated };
+      },
+      async read(ctxRef, params) {
+        calls.push(['read', params]);
+        return { content: body, truncated: false };
+      },
+      async a11y(ctxRef, params) {
+        calls.push(['a11y', params]);
+        if (failA11y) throw Object.assign(new Error('a11y 挂了'), { code: 'BROWSER_TIMEOUT' });
+        return { count: 12, nodes: headings.map((name, index) => ({ role: 'heading', name, depth: 1, ref: `n${index}` })), truncated: false };
+      },
+    },
+    config: { snapshot() { return { root: sandboxRoot, port: 0, idleMs: 1000, maxTabs: 5, downloadDir: `${sandboxRoot}/downloads`, captureConsole: true, captureNetwork: true, viewport: { width: 800, height: 600 } }; } },
+    async close() {},
+  };
+  return { service, calls };
+}
+
+test('browser_open 省略 brief 时返回值与旧版逐字节一致（向后兼容）', async () => {
+  const { service } = fakeBriefService();
+  const tools = await buildToolTable(service);
+  const openTool = tools.find((tool) => tool.name === 'browser_open');
+
+  const withoutBrief = await openTool.run({ url: 'https://a.test/' });
+  const explicitFalse = await openTool.run({ url: 'https://a.test/', brief: false });
+
+  // 旧版的形状是 { ok, ctx, tab, url, title } —— 一个字段都不许多
+  assert.deepEqual(Object.keys(withoutBrief).sort(), ['ctx', 'ok', 'tab', 'title', 'url']);
+  assert.equal(JSON.stringify(withoutBrief), JSON.stringify(explicitFalse), 'brief 省略与 brief:false 必须完全一致');
+  assert.deepEqual(withoutBrief, { ok: true, ctx: 'c1', tab: 't1', url: 'https://a.test/', title: 'T' });
+});
+
+test('browser_open brief:true 返回 interactiveCount/headings/textPreview 三项概要', async () => {
+  const { service } = fakeBriefService();
+  const tools = await buildToolTable(service);
+  const openTool = tools.find((tool) => tool.name === 'browser_open');
+
+  const result = await openTool.run({ url: 'https://a.test/', brief: true });
+  assert.equal(result.ok, true);
+  assert.equal(result.ctx, 'c1', 'brief 不能改变主契约字段');
+  assert.equal(typeof result.brief, 'object');
+  assert.equal(typeof result.brief.interactiveCount, 'number', 'interactiveCount 必须是数字');
+  assert.ok(result.brief.interactiveCount > 0, 'interactiveCount 应大于 0');
+  assert.ok(Array.isArray(result.brief.headings), 'headings 必须是数组');
+  assert.ok(result.brief.headings.length <= 3, `headings 最多 3 条，实际 ${result.brief.headings.length}`);
+  assert.equal(result.brief.headings[0], '标题一');
+  assert.equal(typeof result.brief.textPreview, 'string');
+  assert.ok(Array.from(result.brief.textPreview).length <= 200, `textPreview 不得超过 200 字，实际 ${Array.from(result.brief.textPreview).length}`);
+  assert.equal(typeof result.brief.truncated, 'boolean');
+});
+
+test('browser_open brief 的 truncated 覆盖「元素数到 200 上限」的情况', async () => {
+  // 裁决：interactiveCount 封顶 200 时**不加新字段**，用已有的 truncated 表示「这不是真实总数」。
+  const { service } = fakeBriefService({ snapshotTruncated: true });
+  const tools = await buildToolTable(service);
+  const result = await tools.find((tool) => tool.name === 'browser_open').run({ url: 'https://a.test/', brief: true });
+
+  assert.equal(result.brief.truncated, true, '元素数触顶时 brief.truncated 必须为 true，否则调用方会误以为概要是全量');
+  assert.equal(result.brief.interactiveCount, 3, '计数本身仍是 snapshot 给的条数（上限内就是真实条数）');
+  assert.equal(JSON.stringify(result).includes('200+'), false, '不允许出现 200+ 这种半数字类型');
+});
+
+test('browser_open brief 里的概要不得带本机绝对路径', async () => {
+  const { service } = fakeBriefService();
+  const tools = await buildToolTable(service);
+  const result = await tools.find((tool) => tool.name === 'browser_open').run({ url: 'https://a.test/', brief: true });
+
+  const serialized = JSON.stringify(result.brief);
+  assert.ok(!serialized.includes(sandboxRoot), `概要泄漏了本机路径：${serialized}`);
+  assert.ok(serialized.includes('<path>'), '命中的路径应被替换成 <path> 占位符');
+});
+
+test('browser_open brief 用 compact 读正文（成本口径：只读一次 txt）', async () => {
+  const { service, calls } = fakeBriefService();
+  const tools = await buildToolTable(service);
+  await tools.find((tool) => tool.name === 'browser_open').run({ url: 'https://a.test/', brief: true });
+
+  const readCalls = calls.filter(([name]) => name === 'read');
+  assert.equal(readCalls.length, 1, `brief 只该读一次正文，实际 ${readCalls.length} 次`);
+  assert.equal(readCalls[0][1].format, 'txt');
+  assert.equal(readCalls[0][1].compact, true, '必须要求 compact，否则正文里全是换行与多余空白');
+  assert.equal(calls.filter(([name]) => name === 'snapshot').length, 1);
+  assert.equal(calls.filter(([name]) => name === 'a11y').length, 1);
+});
+
+test('browser_open brief 失败时降级但不影响打开结果', async () => {
+  const { service } = fakeBriefService({ failA11y: true });
+  const tools = await buildToolTable(service);
+  const result = await tools.find((tool) => tool.name === 'browser_open').run({ url: 'https://a.test/', brief: true });
+
+  assert.equal(result.ok, true, '概要失败不该把整次 open 判失败（页面其实已经开好了）');
+  assert.equal(result.ctx, 'c1');
+  assert.equal(result.brief.degraded, true, '降级要显式标记');
+  assert.deepEqual(result.brief.headings, []);
+  assert.equal(result.brief.textPreview, '');
+});
+
 test('browser_status 不泄漏本机路径（下载目录只回名字）', async () => {
   const response = await callTool('browser_status');
   const text = response.result.content[0].text;

@@ -34,6 +34,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 
+import { buildToolTable } from '../../lib/index.js';
 import { detectKernels } from '../../lib/shared/detect-browser-kernel.mjs';
 
 // ── L3 门槛：不满足就 skip（并把原因写进报告，不把"没环境"变成"失败"）──
@@ -310,6 +311,24 @@ test('setValue {checked:false} 取消勾选（原 clearField 取消勾选）', n
   });
 });
 
+test('browser_open brief:true 在真页面上给出真实概要（L3）', needsBrowser, async () => {
+  // brief 是工具层的能力（不在 service 门面上），所以这里走工具表跑真页面。
+  const tools = await buildToolTable(harness.service);
+  const opened = await tools.find((tool) => tool.name === 'browser_open').run({ url: `${harness.origin}/`, brief: true });
+  try {
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    assert.equal(typeof opened.brief.interactiveCount, 'number');
+    assert.ok(opened.brief.interactiveCount > 0, `真页面上应有可交互元素，实际 ${opened.brief.interactiveCount}`);
+    assert.ok(opened.brief.headings.includes('标题'), `headings 应含页面 h1，实际 ${JSON.stringify(opened.brief.headings)}`);
+    assert.ok(opened.brief.headings.length <= 3);
+    assert.ok(opened.brief.textPreview.includes('点击我'), `textPreview 应含正文，实际 ${JSON.stringify(opened.brief.textPreview.slice(0, 60))}`);
+    assert.ok(Array.from(opened.brief.textPreview).length <= 200, 'textPreview 不得超过 200 字');
+    assert.ok(!JSON.stringify(opened.brief).includes(harness.root), '概要不得带本机路径');
+  } finally {
+    await harness.service.sessions.close(opened.ctx).catch(() => {});
+  }
+});
+
 // ══════════════════════════════ B 类：页面行为 ══════════════════════════════
 
 test('snapshot 返回 url/title/elements', needsBrowser, async () => {
@@ -375,6 +394,76 @@ test('read content markdown 含标题与链接', needsBrowser, async () => {
     const result = await page(ctx).read({ ctx }, { mode: 'markdown' });
     assert.ok(result.content.startsWith('# '), result.content.split('\n')[0]);
     assert.ok(result.content.includes(']('), 'markdown 应含链接语法');
+  });
+});
+
+// ── read 的 compact（压掉连续空白）：先写断言，再实现 ─────────────────────
+//
+// 需求来自真实使用反馈：markdown 里表格/列表之间常有大段连续空行，读起来噪声大。
+// 口径：3 个及以上连续换行压成 2 个（保留段落分隔，不把段落粘在一起），行尾空白去掉；
+//       只作用于 content(txt) 与 markdown，extract 的结构化字段与 html/json 输出不处理。
+
+/** 把 #base 的内容改造成「多空行 + 行尾空格」的样本（不改 fixture，避免影响其他用例）。 */
+const SPACED_TEXT = '第一段   \n\n\n\n\n第二段  \n\n\n第三段\t\n';
+
+test('read compact 把连续空行压成一段（content txt 生效）', needsBrowser, async () => {
+  await withPage(async ({ ctx }) => {
+    const api = page(ctx);
+    await api.evaluate({ ctx }, {
+      script: `const el = document.getElementById('base'); el.style.whiteSpace = 'pre-wrap'; el.textContent = ${JSON.stringify(SPACED_TEXT)}; return 1;`,
+    });
+
+    const plain = await api.read({ ctx }, { mode: 'content', format: 'txt', selector: '#base' });
+    assert.match(plain.content, /\n{3,}/, `原始文本应含 3 个以上连续换行，实际：${JSON.stringify(plain.content)}`);
+    assert.match(plain.content, /[ \t]+\n/, '原始文本应含行尾空白');
+
+    const compacted = await api.read({ ctx }, { mode: 'content', format: 'txt', selector: '#base', compact: true });
+    assert.doesNotMatch(compacted.content, /\n{3,}/, `压缩后不应有 3 个以上连续换行：${JSON.stringify(compacted.content)}`);
+    assert.doesNotMatch(compacted.content, /[ \t]+\n/, '压缩后行尾不应有空白');
+    for (const piece of ['第一段', '第二段', '第三段']) {
+      assert.ok(compacted.content.includes(piece), `压缩不该丢内容，缺：${piece}`);
+    }
+    // 段落之间仍保留一个空行（2 个换行），不是粘成一行
+    assert.match(compacted.content, /第一段\n\n第二段/, `段落应保留分隔：${JSON.stringify(compacted.content)}`);
+  });
+});
+
+test('read compact 省略时行为不变（向后兼容）', needsBrowser, async () => {
+  await withPage(async ({ ctx }) => {
+    const api = page(ctx);
+    await api.evaluate({ ctx }, {
+      script: `const el = document.getElementById('base'); el.style.whiteSpace = 'pre-wrap'; el.textContent = ${JSON.stringify(SPACED_TEXT)}; return 1;`,
+    });
+    const omitted = await api.read({ ctx }, { mode: 'content', format: 'txt', selector: '#base' });
+    const explicitFalse = await api.read({ ctx }, { mode: 'content', format: 'txt', selector: '#base', compact: false });
+    assert.equal(explicitFalse.content, omitted.content, 'compact:false 必须与省略参数完全一致');
+    assert.match(omitted.content, /\n{3,}/, '省略 compact 时保留原始空白（老调用方零影响）');
+  });
+});
+
+test('read compact 作用于 markdown', needsBrowser, async () => {
+  await withPage(async ({ ctx }) => {
+    const api = page(ctx);
+    // <pre> 的 textContent 原样保留换行，markdown 转换会把多空行带进输出
+    await api.evaluate({ ctx }, {
+      script: `const pre = document.createElement('pre'); pre.id = 'md-only'; pre.textContent = ${JSON.stringify(SPACED_TEXT)}; document.body.appendChild(pre); return 1;`,
+    });
+    const plain = await api.read({ ctx }, { mode: 'markdown' });
+    assert.match(plain.content, /\n{3,}/, `markdown 原文应含 3 个以上连续换行：${JSON.stringify(plain.content.slice(0, 200))}`);
+    const compacted = await api.read({ ctx }, { mode: 'markdown', compact: true });
+    assert.doesNotMatch(compacted.content, /\n{3,}/, `markdown 压缩后不应有 3 个以上连续换行：${JSON.stringify(compacted.content.slice(0, 200))}`);
+    assert.ok(compacted.content.includes('# '), 'markdown 压缩不该破坏标题语法');
+    assert.ok(compacted.content.length <= plain.content.length, '压缩后长度不应变大');
+  });
+});
+
+test('read compact 不作用于 extract（结构化字段保持原样）', needsBrowser, async () => {
+  await withPage(async ({ ctx }) => {
+    const api = page(ctx);
+    const plain = await api.read({ ctx }, { mode: 'extract', selector: '.card', fields: { title: '.t' } });
+    const withCompact = await api.read({ ctx }, { mode: 'extract', selector: '.card', fields: { title: '.t' }, compact: true });
+    assert.deepEqual(withCompact.items, plain.items, 'extract 的字段值不能被压缩改变');
+    assert.equal(plain.items.length, 2, '卡片应有 2 条');
   });
 });
 

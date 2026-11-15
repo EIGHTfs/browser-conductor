@@ -30,6 +30,7 @@ import {
   clipJson,
   logFileFor,
   readEntries,
+  readEntry,
 } from '../../lib/core/observe/index.mjs';
 import { detectKernels } from '../../lib/shared/detect-browser-kernel.mjs';
 
@@ -344,6 +345,65 @@ test('日志文件权限是 0600（console/network 可能含敏感内容）', ()
   });
 });
 
+// ── 账本结构与翻页（诊断反馈：值丢失 / tab 为 null / 顺序非单调 / 无法翻页） ──
+//
+// 断言先写：这些是"事后能不能复现操作"的判据，不是格式偏好。
+
+test('ops 条目带单调 seq，读取按 seq 升序（时间戳不参与排序）', () => {
+  return withRoot('ops-seq', (root) => {
+    // 故意让 at 乱序（模拟并发/时钟回拨）：排序必须只认 seq
+    appendEntry('ops', { at: 9_000, action: 'late' }, { root });
+    appendEntry('ops', { at: 1_000, action: 'early' }, { root });
+    appendEntry('ops', { at: 5_000, action: 'middle' }, { root });
+    const { entries } = readEntries('ops', { root, lines: 10 });
+    assert.deepEqual(entries.map((entry) => entry.action), ['late', 'early', 'middle']);
+    const seqs = entries.map((entry) => entry.seq);
+    assert.deepEqual(seqs, [...seqs].sort((left, right) => left - right), `seq 必须单调，实际 ${JSON.stringify(seqs)}`);
+  });
+});
+
+test('observe lines 是 tail 语义：取最新 N 条', () => {
+  return withRoot('ops-tail', (root) => {
+    appendMany('ops', [1, 2, 3, 4, 5].map((index) => ({ at: index, action: `step${index}` })), root);
+    const { entries } = readEntries('ops', { root, lines: 2 });
+    assert.deepEqual(entries.map((entry) => entry.action), ['step4', 'step5']);
+  });
+});
+
+test('observe 支持 beforeSeq 翻页（取更早的 N 条）', () => {
+  return withRoot('ops-before', (root) => {
+    appendMany('ops', [1, 2, 3, 4, 5].map((index) => ({ at: index, action: `step${index}` })), root);
+    const all = readEntries('ops', { root, lines: 5 }).entries;
+    const cursor = all[2].seq; // 第 3 条
+    const older = readEntries('ops', { root, lines: 2, beforeSeq: cursor }).entries;
+    assert.deepEqual(older.map((entry) => entry.action), ['step1', 'step2'], `beforeSeq 应取更早的两条，实际 ${JSON.stringify(older.map((entry) => entry.action))}`);
+  });
+});
+
+test('observe 支持按 ctx 与 client 过滤', () => {
+  return withRoot('ops-filter', (root) => {
+    appendEntry('ops', { at: 1, action: 'navigate', ctx: 'c1', client: 'mcp_browser#a1' }, { root });
+    appendEntry('ops', { at: 2, action: 'navigate', ctx: 'c2', client: 'mcp_browser#b2' }, { root });
+    appendEntry('ops', { at: 3, action: 'click', ctx: 'c1', client: 'mcp_browser#b2' }, { root });
+    assert.deepEqual(readEntries('ops', { root, lines: 10, ctx: 'c1' }).entries.map((entry) => entry.action), ['navigate', 'click']);
+    assert.deepEqual(readEntries('ops', { root, lines: 10, client: 'mcp_browser#b2' }).entries.map((entry) => entry.action), ['navigate', 'click']);
+    assert.deepEqual(readEntries('ops', { root, lines: 10, ctx: 'c1', client: 'mcp_browser#b2' }).entries.map((entry) => entry.action), ['click']);
+  });
+});
+
+test('读取时截断会标 truncated + fullLength，并能按 seq 取全文', () => {
+  return withRoot('ops-truncate', (root) => {
+    const long = 'x'.repeat(2_000);
+    appendEntry('ops', { at: 1, action: 'read', result: { content: long } }, { root });
+    const [entry] = readEntries('ops', { root, lines: 1 }).entries;
+    assert.equal(entry.truncated, true, '超长字段必须标 truncated');
+    assert.equal(typeof entry.fullLength, 'number');
+    assert.ok(entry.fullLength > 500, `fullLength 应是原始长度，实际 ${entry.fullLength}`);
+    const full = readEntry('ops', { root, seq: entry.seq });
+    assert.equal(full.result.content.length, 2_000, '按 seq 取回的应是全文');
+  });
+});
+
 // ── L3：需真浏览器或浏览器侧登录态的规格 ───────────────────────────────────
 //
 // 判据都在浏览器里（cookie / httpOnly / localStorage / 上下文登录态），L1 造出来只能是假绿。
@@ -475,10 +535,12 @@ test('open 不记入 ops（会话创建不是一次操作）', { skip: L3_SKIP |
   // 来源: verify-data.mjs:L166 —— ops 只记「操作」，开会话不是操作
   await withRealService(async ({ service, origin, root }) => {
     await service.sessions.open({});
-    assert.deepEqual(readEntries('ops', { root, lines: 20 }).entries, [], 'open 不应产生 ops 记录');
+    // 守护生命周期事件（action=daemon）本来就会进 ops；这里只看"操作"类记录
+    const opsOnly = () => readEntries('ops', { root, lines: 50 }).entries.filter((entry) => entry.action !== 'daemon');
+    assert.deepEqual(opsOnly(), [], 'open 不应产生操作类 ops 记录');
     // 对照组：真做一次操作后必须有记录，证明上面不是「文件根本没写」
     const ctx = await openAt(service, origin);
-    const afterOps = readEntries('ops', { root, lines: 20 }).entries;
+    const afterOps = opsOnly();
     assert.ok(afterOps.length > 0, 'navigate 之后 ops 必须有记录（否则上一条断言是假绿）');
     assert.ok(afterOps.every((entry) => entry.action !== 'open'), '依然不应出现 action=open');
     void ctx;

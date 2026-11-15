@@ -14,26 +14,13 @@
   "exports": {
     ".": "./lib/index.js",
     "./mcp": "./lib/mcp/server.mjs",
-    "./dsh": "./lib/dsh/index.js",
-    "./client": "./ui/client.js",
+    "./http": "./lib/http/server.mjs",
     "./package.json": "./package.json"
-  },
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "platform": "web"
-    }
   },
   "files": [
     "bin",
     "lib",
-    "ui",
-    "shared",
-    "skills",
     "docs",
-    "cordis.patch.yml",
     "README.md",
     "LICENSE",
     "CHANGELOG.md"
@@ -42,9 +29,7 @@
     "test": "node --test test/spec/*.spec.mjs",
     "test:spec": "node --test test/spec/*.spec.mjs",
     "spec:import": "node scripts/import-legacy-spec.mjs",
-    "spec:count": "node scripts/spec-count.mjs",
-    "build:client": "node scripts/build-client.mjs",
-    "check:client": "node scripts/build-client.mjs --check"
+    "spec:count": "node scripts/spec-count.mjs"
   },
   "dependencies": {},
   "peerDependencies": {}

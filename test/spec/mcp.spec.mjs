@@ -356,6 +356,33 @@ test('browser_open brief 失败时降级但不影响打开结果', async () => {
   assert.equal(result.brief.textPreview, '');
 });
 
+test('browser_status 的 daemon 透传重启三字段（restartCount / lastRestartAt / lastRestartReason）', async () => {
+  // 调用方要能「当场判断是不是守护重启过」，不必自己存 startedAt 去比较；
+  // 这三个字段由能力层维护，工具层只做白名单透传 —— 白名单漏一个就等于能力层白做。
+  const neverRestarted = await buildToolTable({
+    daemon: { async status() { return { running: true, pid: 1, token: 'tok', idleMs: 1000, maxTabs: 5, connections: 0 }; }, async ensure() {}, async stop() {} },
+    sessions: { async list() { return []; }, async open() { return { ctx: 'c1' }; }, async close() {}, async get() { return null; } },
+    config: { snapshot() { return { root: sandboxRoot, idleMs: 1000, maxTabs: 5, downloadDir: `${sandboxRoot}/d`, captureConsole: true, captureNetwork: true, viewport: { width: 1, height: 1 } }; } },
+    async close() {},
+  });
+  const fresh = await neverRestarted.find((tool) => tool.name === 'browser_status').run({ action: 'state' });
+  assert.deepEqual(Object.keys(fresh.daemon).filter((key) => key.startsWith('restart') || key.startsWith('lastRestart')).sort(), ['lastRestartAt', 'lastRestartReason', 'restartCount']);
+  assert.equal(fresh.daemon.restartCount, 0, '没重启过时 restartCount 必须是 0（不是 undefined/null）');
+  assert.equal(fresh.daemon.lastRestartAt, null);
+  assert.equal(fresh.daemon.lastRestartReason, null);
+
+  const restarted = await buildToolTable({
+    daemon: { async status() { return { running: true, pid: 1, token: 'tok', connections: 0, restartCount: 2, lastRestartAt: '2026-11-16T00:00:00.000Z', lastRestartReason: 'crash-restart#2' }; }, async ensure() {}, async stop() {} },
+    sessions: { async list() { return []; }, async open() { return { ctx: 'c1' }; }, async close() {}, async get() { return null; } },
+    config: { snapshot() { return { root: sandboxRoot, idleMs: 1000, maxTabs: 5, downloadDir: `${sandboxRoot}/d`, captureConsole: true, captureNetwork: true, viewport: { width: 1, height: 1 } }; } },
+    async close() {},
+  });
+  const survived = await restarted.find((tool) => tool.name === 'browser_status').run({ action: 'state' });
+  assert.equal(survived.daemon.restartCount, 2, '重启计数必须原样透传（不能被白名单吃掉）');
+  assert.equal(survived.daemon.lastRestartAt, '2026-11-16T00:00:00.000Z');
+  assert.equal(survived.daemon.lastRestartReason, 'crash-restart#2');
+});
+
 test('browser_status 不泄漏本机路径（下载目录只回名字）', async () => {
   const response = await callTool('browser_status');
   const text = response.result.content[0].text;

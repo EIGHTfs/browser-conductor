@@ -1021,6 +1021,33 @@ test('标签上限报错文案带上限与现有标签的 URL（原文案断言�
   });
 });
 
+test('真守护：杀掉内核后 restartCount 增加且 lastRestartReason 形如 crash-restart#N', { ...needsBrowser, timeout: 120_000 }, async () => {
+  // 这条只断言「键存在」是不够的 —— 必须证明值真的变了，否则白名单通了但能力层没记账也看不出来。
+  const tools = await buildToolTable(harness.service);
+  const statusTool = tools.find((tool) => tool.name === 'browser_status');
+
+  const before = await statusTool.run({ action: 'state' });
+  assert.equal(typeof before.daemon.restartCount, 'number', 'restartCount 必须是数字');
+  assert.ok(Number.isInteger(before.daemon.browserPid) && before.daemon.browserPid > 0, `拿不到内核 pid：${JSON.stringify(before.daemon)}`);
+
+  // 直接杀掉内核进程（我们自己的临时守护，不涉及任何外部进程）
+  process.kill(before.daemon.browserPid, 'SIGKILL');
+
+  // 守护按「崩溃重启预算」自动拉起，记账在重启时写入；轮询到收敛（不用固定 sleep 撞运气）
+  const deadline = Date.now() + 60_000;
+  let after = before;
+  while (Date.now() < deadline) {
+    after = await statusTool.run({ action: 'state' });
+    if (after.daemon.restartCount > before.daemon.restartCount) break;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+
+  assert.ok(after.daemon.restartCount > before.daemon.restartCount, `杀掉内核后 restartCount 应变大：${before.daemon.restartCount} → ${after.daemon.restartCount}`);
+  assert.match(String(after.daemon.lastRestartReason), /^crash-restart#\d+$/, `lastRestartReason 应形如 crash-restart#N，实际 ${JSON.stringify(after.daemon.lastRestartReason)}`);
+  assert.ok(typeof after.daemon.lastRestartAt === 'string' && !Number.isNaN(Date.parse(after.daemon.lastRestartAt)), `lastRestartAt 应是可解析的时间串，实际 ${JSON.stringify(after.daemon.lastRestartAt)}`);
+  assert.equal(after.daemon.running, true, '重启后守护应回到运行态');
+});
+
 // ══════════════════════════════ 保留 todo：本阶段没有的能力（写明原因） ══════════════════════════════
 
 test.todo('selectOption by text —— 未实现：core 的 setValue 对 <select> 只按 value 赋值，不支持「可见文本 / 序号」（契约 2.10 要求三种形态）');

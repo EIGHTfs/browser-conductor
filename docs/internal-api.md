@@ -60,7 +60,7 @@ export async function createService({ config, log })   // 幂等：重复调用�
   tabs:    { list(ctxId), open(ctxId), switch(ctxId, tabId), close(ctxId, tabId), reset(ctxId) },
   page:    { navigate, snapshot, a11y, read, click, type, setValue, eval, wait, challenge, input, screenshot, download },
   observe: { append(kind, entry), read(kind, { lines, beforeSeq, ctx, client }), entry(kind, seq), clear(kind, { keep }) },
-  history: { list(ctxId, { limit }) },   // 该上下文的操作记录（数据来自 ops 按 ctx 过滤，不另建存储）
+  history: { list(ctxId, { limit }) },   // → Array<ops entry>，按 seq 升序；数据来自 ops 按 ctx 过滤，**不另建存储**
   auth:    { exportCookies(ctxId, { path }), importCookies({ path, ctxId, url }) },
   config:  { snapshot() },          // 生效配置的只读快照（见 §2.3），协议层 /state 用它补配置类字段
   close()

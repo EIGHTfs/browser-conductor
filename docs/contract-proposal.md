@@ -86,7 +86,7 @@ parameters: {
   （实测踩过：页面莫名 about:blank / tab id 不存在 / a11y 返回 0 节点，现象像三个 bug，实则守护刚重启。）
 - `setViewport` 返回：`{ viewport: { width, height }, clamped: boolean }`。语义：
   - **立刻对当前活动页生效**（`page.setViewportSize`），并写入配置 → **新开上下文沿用**改过的值
-  - 夹取规则：宽 320–1920、高 240–1200；任一边低于 640×360 的基线时按 640×360 兜底，此时 `clamped: true`
+  - 夹取规则：宽 320–1920、高 240–1200；任一边低于 640×360 的基线时按 640×360 兜底。**上下界越界都置 `clamped: true`**（只要发生了夹取就为 true，不只下界）
   - 需要 `width` / `height` 两个参数，缺一个报 `BROWSER_TARGET_INVALID`
 - `challenge` 返回：`{ blocked: boolean, kind: 'cloudflare'|'recaptcha'|'hcaptcha'|'turnstile'|'generic'|null, markers: string[] }`。
 
@@ -253,7 +253,7 @@ properties: {
 
 **`target` 指向 `<select>` 时**走选项选择（不是写 value 属性）：
 - 按 `value`（选项的 value）或 `label`（可见文本）选中；二者都给时 `value` 优先
-- 返回 `{ ok: true, method: 'selectOption', selected: { value, label } }`；多选 select 可传数组
+- 返回 `{ ok: true, method: 'selectOption', selected: { value, label } }`；**多选 select 传数组时返回 `selected: [{ value, label }]`**（数组），单选始终是对象
 - 匹配不到时报 `BROWSER_TARGET_NOT_FOUND`，**`context` 里带 `availableOptions`**（让调用方知道有哪些选项可选）
 
 写值走**原生 setter + input/change 事件**（React/Vue 受控组件才生效）。
@@ -332,7 +332,7 @@ properties: {
 
 - `logs` → `{ total, entries }`：**tail 语义**（最新 `lines` 条），`total` 是全量行数而非返回条数；带 `beforeSeq` 时取更早的一页。
 - `entry` → `{ entry }`：按 `seq` 取单条**完整内容**（不受列表的截断影响）。
-- `history` → `{ entries }`（当前上下文操作账本）
+- `history` → `{ entries }`（当前上下文操作账本）。**口径**：只含该 `ctx` 的操作记录，**`action:'daemon'` 的生命周期事件不进 ctx 维度的 history**（它们没有 ctx，混进来会让调用方困惑；要看守护事件走 `observe{kind:'ops'}`）。
 - `replay` → 按历史序号重放，仅 allowlist 动作（navigate / click / type / evaluate），其它报 `BROWSER_TARGET_INVALID` 并在 `hint` 里列出可重放动作；成功返 `{ replayed: true, action, result }`
 - `clear` → `{ cleared, kept }`
 

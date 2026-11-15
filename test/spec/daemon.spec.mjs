@@ -2,43 +2,713 @@
  * 规格：守护进程与回环代理
  *
  * 全部来自参考实现的 verify-daemon.mjs（共 35 条断言）。
- * 现在是 test.todo：实现到哪条，就把那条改成真断言并删掉 todo。
- * 判定标准请照抄原断言的语义，不要"差不多就行"——这些是历史缺陷换来的。
+ * 实现到哪条就把那条改成真断言——已转成真断言的条目见各 test 上方的「来源」注记，
+ * 还没实现的保持 test.todo（不能让测试变绿而删/放宽断言）。
+ *
+ * 本机没有 chromium 时怎么验：用**假内核**替代真浏览器。假内核只实现 CDP 的三个只读
+ * 元数据端点（/json/version、/json/list、/json/protocol）与 --remote-debugging-port 解析，
+ * 足以验证守护进程生命周期、代理凭据门/白名单、状态文件与 CLI 防御性行为。
+ * 真浏览器才需要的那几条（隔离上下文、页面渲染、WebSocket 长连接）仍是 todo。
  */
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
-test.todo('守护进程启动');   // 来源: verify-daemon.mjs:L184
-test.todo('守护进程启动');   // 来源: verify-daemon.mjs:L188
-test.todo('状态文件含 token 且不对外开放');   // 来源: verify-daemon.mjs:L195
-test.todo('无 token 访问公开端口被拒 (401)');   // 来源: verify-daemon.mjs:L197
-test.todo('白名单外的路径被拒 (403)');   // 来源: verify-daemon.mjs:L199
-test.todo('CDP /json/version');   // 来源: verify-daemon.mjs:L202
-test.todo('元数据 ws 地址被改写为走代理并带 token');   // 来源: verify-daemon.mjs:L203
-test.todo('首个请求正常 200（同一条连接复用前的基线）');   // 来源: verify-daemon.mjs:L230
-test.todo('代理在响应后主动收掉非升级连接（不悬挂、不占连接计数）');   // 来源: verify-daemon.mjs:L237
-test.todo('CDP WebSocket 空闲 11s 后仍可用（F20，真正长连接路径）');   // 来源: verify-daemon.mjs:L252
-test.todo('两个隔离上下文（不同 browserContextId）');   // 来源: verify-daemon.mjs:L266
+const BIN = fileURLToPath(new URL('../../bin/browsersvc.mjs', import.meta.url));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 假内核脚本：只实现 CDP 只读元数据端点，够验守护进程/代理，不需要真浏览器。 */
+const FAKE_KERNEL = `#!/usr/bin/env node
+const http = require('node:http');
+const { writeFileSync } = require('node:fs');
+const port = Number((process.argv.find((arg) => arg.startsWith('--remote-debugging-port=')) ?? '').split('=')[1]);
+const pidFile = process.env.FAKE_KERNEL_PID_FILE;
+if (pidFile) writeFileSync(pidFile, String(process.pid));
+const send = (res, status, body) => {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) });
+  res.end(payload);
+};
+const server = http.createServer((req, res) => {
+  const path = (req.url || '/').split('?')[0];
+  if (path === '/json/version') {
+    return send(res, 200, {
+      Browser: 'FakeChrome/1.0',
+      'Protocol-Version': '1.3',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:' + port + '/devtools/browser/fake',
+    });
+  }
+  if (path === '/json/list') return send(res, 200, []);
+  if (path === '/json/protocol') return send(res, 200, { version: { major: '1', minor: '3' } });
+  if (path.startsWith('/devtools/')) return send(res, 200, { ok: true });
+  return send(res, 404, { error: 'not found' });
+});
+server.listen(port, '127.0.0.1');
+const stop = () => server.close(() => process.exit(0));
+process.on('SIGTERM', stop);
+process.on('SIGINT', stop);
+`;
+
+/** 造一个可执行的假内核，返回路径。 */
+function makeFakeKernel() {
+  const dir = mkdtempSync(join(execBaseDir(), 'kernel-'));
+  const file = join(dir, 'fake-kernel.cjs');
+  writeFileSync(file, FAKE_KERNEL);
+  chmodSync(file, 0o755);
+  return { dir, file };
+}
+
+/**
+ * 挑一个「真的能执行文件」的目录来放假内核。
+ *
+ * 本机 /tmp 是 tmpfs + noexec：文件有可执行位也 execve 不了，而守护进程是按可执行文件
+ * 直接 spawn 内核的（不经过 shell），所以必须**实测**而不是靠猜。
+ *
+ * 三段式（契约 §4.3）：
+ *  1) 显式入口 MCP_BROWSER_TEST_EXEC_DIR（最高优先，CI 上可指定）；
+ *  2) 从系统信息推导候选：node 所在目录（必然可执行）、os.tmpdir()、os.homedir()
+ *     —— 不写死任何具体路径名单（换机器即失效的目录布局不能固化进代码）；
+ *  3) 每个候选都实跑一次探测脚本，跑通才算可用；全失败则如实报错并提示用环境变量。
+ */
+let cachedExecBase = null;
+function execBaseDir() {
+  if (cachedExecBase) return cachedExecBase;
+  const candidates = [
+    process.env.MCP_BROWSER_TEST_EXEC_DIR,
+    dirname(process.execPath),
+    tmpdir(),
+    homedir(),
+  ].filter((dir) => typeof dir === 'string' && dir.length > 0);
+  const failures = [];
+  for (const base of candidates) {
+    let dir = null;
+    try {
+      // 建目录本身也可能失败（如 node 所在目录不可写）：必须一起纳入实测范围
+      dir = mkdtempSync(join(base, 'execprobe-'));
+      const probe = join(dir, 'probe.sh');
+      writeFileSync(probe, '#!/bin/sh\nexit 0\n');
+      chmodSync(probe, 0o755);
+      execFileSync(probe, { stdio: 'ignore' });
+      cachedExecBase = dir;
+      return dir;
+    } catch (error) {
+      failures.push(`${base}: ${error?.code ?? error?.message ?? 'unknown'}`);
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  throw new Error(`找不到可执行目录来放假内核（noexec 挂载上无法 spawn）。请用 MCP_BROWSER_TEST_EXEC_DIR 指定一个可执行目录。已尝试：\n${failures.join('\n')}`);
+}
+
+/** 跑一条 CLI 命令，收集 stdout/stderr 与退出码。 */
+function runCli(args, { timeoutMs = 40_000, env = {} } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [BIN, ...args], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, ...env },
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* 已退出 */
+      }
+    }, timeoutMs);
+    timer.unref?.();
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      let json = null;
+      try {
+        json = JSON.parse(stdout);
+      } catch {
+        json = null;
+      }
+      resolve({ code, stdout, stderr, json, text: stdout + stderr });
+    });
+  });
+}
+
+/** 前台起一个隔离实例（自己拿子进程句柄，方便断言就绪行与退出码）。 */
+function spawnRun(root, args = [], env = {}) {
+  const child = spawn(process.execPath, [BIN, 'run', `--root=${root}`, '--port=0', ...args], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, ...env },
+  });
+  const state = { child, stdout: '', stderr: '' };
+  child.stdout.on('data', (chunk) => {
+    state.stdout += chunk;
+  });
+  child.stderr.on('data', (chunk) => {
+    state.stderr += chunk;
+  });
+  return state;
+}
+
+/** 等 stdout 出现 ready 行（真实契约：守护进程用一行 JSON 报就绪）。 */
+async function waitReady(state, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const line = state.stdout.split('\n').find((row) => row.includes('"ready":true'));
+    if (line) return JSON.parse(line);
+    if (state.child.exitCode !== null) return null;
+    await sleep(100);
+  }
+  return null;
+}
+
+/** 走代理探 CDP 元数据。 */
+async function probe(port, token, path = '/json/version') {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+      signal: AbortSignal.timeout(3000),
+      ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}),
+    });
+    return { status: response.status, body: await response.text() };
+  } catch (error) {
+    return { status: 0, body: String(error) };
+  }
+}
+
+const newRoot = (label) => mkdtempSync(join(tmpdir(), `mcp-browser-${label}-`));
+
+/**
+ * 每个隔离实例分配独立的内部端口基址：测试间共享 9300 段的话，上一个用例残留的内核
+ * 监听会让下一个用例「一探就就绪」，出现与实现无关的偶发失败。
+ */
+let portBaseCursor = 21_000;
+const nextPortBase = () => {
+  portBaseCursor += 37;
+  return portBaseCursor;
+};
+
+/** 起一个能用的实例（假内核 + 临时 root），返回清理函数。 */
+async function bootIsolated({ idleMs = 600_000, extraArgs = [], label = 'daemon' } = {}) {
+  const kernel = makeFakeKernel();
+  const root = newRoot(label);
+  const state = spawnRun(root, [
+    `--kernel=${kernel.file}`,
+    `--idle-ms=${idleMs}`,
+    '--start-timeout=8000',
+    `--internal-port-base=${nextPortBase()}`,
+    ...extraArgs,
+  ]);
+  const ready = await waitReady(state);
+  return {
+    ...state,
+    ready,
+    root,
+    kernel,
+    async dispose() {
+      // 先走正常 stop（它会把内核一起收走），再兜底 SIGKILL —— 直接 KILL 掉 supervisor
+      // 会跳过退出钩子，把假内核留成孤儿，后续测试可能监听到它的端口从而误判就绪。
+      if (state.child.exitCode === null) {
+        await runCli(['stop', `--root=${root}`]).catch(() => {});
+        try {
+          state.child.kill('SIGKILL');
+        } catch {
+          /* 已退出 */
+        }
+      }
+      rmSync(root, { recursive: true, force: true });
+      rmSync(kernel.dir, { recursive: true, force: true });
+    },
+  };
+}
+
+// ── 1. 启动与状态文件 ────────────────────────────────────────────────────────
+
+test('守护进程启动', async () => {
+  // 来源: verify-daemon.mjs:L188 —— 就绪行必须给出公开端口与内部端口
+  const instance = await bootIsolated();
+  try {
+    assert.ok(instance.ready, `未就绪；stderr=${instance.stderr.slice(0, 300)}`);
+    assert.ok(Number.isInteger(instance.ready.port) && instance.ready.port > 0, '公开端口必须有效');
+    assert.ok(Number.isInteger(instance.ready.internalPort) && instance.ready.internalPort > 0, '内部端口必须有效');
+    assert.notEqual(instance.ready.port, instance.ready.internalPort, '公开端口与内部端口不能是同一个');
+  } finally {
+    await instance.dispose();
+  }
+});
+
+test('守护进程启动', async () => {
+  // 来源: verify-daemon.mjs:L184 的失败分支：起不来时不能静默成功
+  // 这里用「内核不存在」触发，断言进程以非 0 退出且 stdout/stderr 给出原因
+  const root = newRoot('no-kernel');
+  try {
+    const result = await runCli(['run', `--root=${root}`, '--port=0', '--kernel=/nonexistent/chrome-headless-shell', '--start-timeout=2000']);
+    assert.notEqual(result.code, 0, '内核不存在时必须以非 0 退出');
+    assert.match(result.text, /不存在|未找到浏览器内核/, '必须给出可读原因');
+    assert.ok(!result.stdout.includes('"ready":true'), '不得输出 ready 行');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('状态文件含 token 且不对外开放', async () => {
+  // 来源: verify-daemon.mjs:L195 —— token 必须有，且状态文件权限 0600
+  const instance = await bootIsolated();
+  try {
+    const file = join(instance.root, 'service.json');
+    assert.ok(existsSync(file), '状态文件必须存在');
+    const state = JSON.parse(readFileSync(file, 'utf8'));
+    assert.equal(typeof state.token, 'string');
+    assert.ok(state.token.length > 0, 'token 不能为空');
+    const mode = statSync(file).mode & 0o777;
+    assert.equal(mode, 0o600, `状态文件权限应为 600，实际 ${mode.toString(8)}`);
+  } finally {
+    await instance.dispose();
+  }
+});
+
+// ── 2. 代理的凭据门与白名单 ─────────────────────────────────────────────────
+
+test('无 token 访问公开端口被拒 (401)', async () => {
+  // 来源: verify-daemon.mjs:L197
+  const instance = await bootIsolated();
+  try {
+    const unauthorized = await probe(instance.ready.port, null);
+    assert.equal(unauthorized.status, 401);
+    const wrong = await probe(instance.ready.port, 'not-the-token');
+    assert.equal(wrong.status, 401, '错误 token 同样 401');
+  } finally {
+    await instance.dispose();
+  }
+});
+
+test('白名单外的路径被拒 (403)', async () => {
+  // 来源: verify-daemon.mjs:L199 —— /json/new 这类控制接口必须挡掉
+  const instance = await bootIsolated();
+  try {
+    const forbidden = await probe(instance.ready.port, instance.ready.token, '/json/new?about:blank');
+    assert.equal(forbidden.status, 403);
+    const protocol = await probe(instance.ready.port, instance.ready.token, '/json/protocol');
+    assert.equal(protocol.status, 200, '/json/protocol 属于白名单');
+  } finally {
+    await instance.dispose();
+  }
+});
+
+test('CDP /json/version', async () => {
+  // 来源: verify-daemon.mjs:L202
+  const instance = await bootIsolated();
+  try {
+    const version = await probe(instance.ready.port, instance.ready.token);
+    assert.equal(version.status, 200);
+    const parsed = JSON.parse(version.body);
+    assert.equal(parsed['Protocol-Version'], '1.3');
+    assert.equal(parsed.Browser, 'FakeChrome/1.0');
+  } finally {
+    await instance.dispose();
+  }
+});
+
+test('元数据 ws 地址被改写为走代理并带 token', async () => {
+  // 来源: verify-daemon.mjs:L203 —— 不改写就等于把内部端口告诉调用方，凭据门失效
+  const instance = await bootIsolated();
+  try {
+    const version = await probe(instance.ready.port, instance.ready.token);
+    const parsed = JSON.parse(version.body);
+    const ws = new URL(parsed.webSocketDebuggerUrl);
+    assert.equal(ws.port, String(instance.ready.port), 'ws 端口必须是代理端口');
+    assert.equal(ws.searchParams.get('token'), instance.ready.token, 'ws 地址必须带 token');
+    assert.ok(parsed.webSocketDebuggerUrl.includes(`/devtools/browser/`), '路径应保持原样');
+  } finally {
+    await instance.dispose();
+  }
+});
+
+test('首个请求正常 200（同一条连接复用前的基线）', async () => {
+  // 来源: verify-daemon.mjs:L230
+  const instance = await bootIsolated();
+  try {
+    const socket = net.createConnection({ host: '127.0.0.1', port: instance.ready.port });
+    const chunks = [];
+    socket.on('data', (chunk) => chunks.push(chunk));
+    await new Promise((resolve) => socket.once('connect', resolve));
+    socket.write(
+      `GET /json/protocol HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer ${instance.ready.token}\r\nconnection: keep-alive\r\n\r\n`,
+    );
+    await sleep(600);
+    const first = Buffer.concat(chunks).toString('latin1');
+    assert.ok(first.startsWith('HTTP/1.1 200'), `首个请求应 200，实际：${first.split('\r\n')[0]}`);
+    socket.destroy();
+  } finally {
+    await instance.dispose();
+  }
+});
+
+test('代理在响应后主动收掉非升级连接（不悬挂、不占连接计数）', async () => {
+  // 来源: verify-daemon.mjs:L237 —— 非升级连接必须 close，否则第二条请求就是免检裸管道
+  const instance = await bootIsolated();
+  try {
+    const socket = net.createConnection({ host: '127.0.0.1', port: instance.ready.port });
+    let closed = false;
+    let received = '';
+    socket.on('data', (chunk) => {
+      received += chunk.toString('latin1');
+    });
+    socket.on('close', () => {
+      closed = true;
+    });
+    await new Promise((resolve) => socket.once('connect', resolve));
+    socket.write(
+      `GET /json/protocol HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer ${instance.ready.token}\r\nconnection: keep-alive\r\n\r\n`,
+    );
+    // 上游响应后代理应主动 end；同一条连接上的第二个请求必须拿不到 200
+    await sleep(1200);
+    const beforeSecond = received;
+    socket.write('PUT /json/new?about:blank HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n');
+    await sleep(800);
+    const afterSecond = received.slice(beforeSecond.length);
+    assert.ok(!afterSecond.includes('HTTP/1.1 200'), `第二个请求不得拿 200，实际：${afterSecond.split('\r\n')[0] ?? '(无响应)'}`);
+    assert.ok(closed, '非升级连接应被代理收掉');
+    socket.destroy();
+  } finally {
+    await instance.dispose();
+  }
+});
+
+// ── 3. 生命周期：空闲退出、崩溃重启 ─────────────────────────────────────────
+
+test('空闲后自动退出', async () => {
+  // 来源: verify-daemon.mjs:L298 —— 只绑回环 + 连接数为 0 才计时，故这里不建任何连接
+  const instance = await bootIsolated({ idleMs: 1500, label: 'idle' });
+  try {
+    assert.ok(instance.ready, '实例必须先就绪');
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline && instance.child.exitCode === null) await sleep(200);
+    assert.notEqual(instance.child.exitCode, null, '空闲后应自行退出');
+  } finally {
+    await instance.dispose();
+  }
+});
+
+test('退出后清理状态文件', async () => {
+  // 来源: verify-daemon.mjs:L299
+  const instance = await bootIsolated({ idleMs: 1500, label: 'idle-clean' });
+  try {
+    const file = join(instance.root, 'service.json');
+    assert.ok(existsSync(file), '运行期应有状态文件');
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline && existsSync(file)) await sleep(200);
+    assert.ok(!existsSync(file), '退出后状态文件必须删掉');
+  } finally {
+    await instance.dispose();
+  }
+});
+
+test('退出后端口释放', async () => {
+  // 来源: verify-daemon.mjs:L300
+  const instance = await bootIsolated({ idleMs: 1500, label: 'idle-port' });
+  try {
+    const port = instance.ready.port;
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline && instance.child.exitCode === null) await sleep(200);
+    const after = await probe(port, instance.ready.token);
+    assert.equal(after.status, 0, '退出后公开端口不应再可连');
+  } finally {
+    await instance.dispose();
+  }
+});
+
+test('浏览器被杀后自动重启', async () => {
+  // 来源: verify-daemon.mjs:L292 —— 杀内核后守护进程要换新内核并更新状态文件
+  const instance = await bootIsolated({ label: 'crash' });
+  try {
+    const file = join(instance.root, 'service.json');
+    const before = JSON.parse(readFileSync(file, 'utf8'));
+    assert.ok(Number.isInteger(before.browserPid), '状态文件里应有内核 pid');
+    process.kill(before.browserPid, 'SIGKILL');
+    const deadline = Date.now() + 30_000;
+    let after = null;
+    while (Date.now() < deadline) {
+      await sleep(300);
+      const current = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
+      if (current?.browserPid && current.browserPid !== before.browserPid) {
+        after = current;
+        break;
+      }
+    }
+    assert.ok(after, '内核被杀后应在 30s 内被重启');
+    assert.notEqual(after.browserPid, before.browserPid);
+  } finally {
+    await instance.dispose();
+  }
+});
+
+test('重启后代理仍可用（自动改指向）', async () => {
+  // 来源: verify-daemon.mjs:L293 —— 新内核换内部端口，代理必须跟着改指向
+  const instance = await bootIsolated({ label: 'crash-proxy' });
+  try {
+    const file = join(instance.root, 'service.json');
+    const before = JSON.parse(readFileSync(file, 'utf8'));
+    process.kill(before.browserPid, 'SIGKILL');
+    const deadline = Date.now() + 30_000;
+    let recovered = null;
+    while (Date.now() < deadline) {
+      await sleep(300);
+      const version = await probe(instance.ready.port, instance.ready.token);
+      if (version.status === 200) {
+        const current = JSON.parse(readFileSync(file, 'utf8'));
+        if (current.browserPid !== before.browserPid) {
+          recovered = current;
+          break;
+        }
+      }
+    }
+    assert.ok(recovered, '重启后代理必须继续可用');
+    assert.equal(recovered.port, before.port, '代理端口不变（调用方无需改配置）');
+  } finally {
+    await instance.dispose();
+  }
+});
+
+// ── 4. CLI 防御性行为（参数校验 / 启动失败不留孤儿） ────────────────────────
+
+test('越界 --port 被配置校验拒绝 (exit 2)', async () => {
+  // 来源: verify-daemon.mjs:L329
+  const result = await runCli(['status', '--port=99999']);
+  assert.equal(result.code, 2, `应 exit 2，实际 ${result.code}`);
+  assert.match(result.text, /无效的 port/, '文案应指出是哪个配置项不合法');
+});
+
+test('--internal-port-base 覆盖默认 9300', async () => {
+  // 来源: verify-daemon.mjs:L344 —— 这个参数曾在旧实现里被静默忽略
+  const kernel = makeFakeKernel();
+  const root = newRoot('intbase');
+  const base = 19700;
+  try {
+    const started = await runCli(['start', `--root=${root}`, '--port=0', `--internal-port-base=${base}`, '--idle-ms=120000', `--kernel=${kernel.file}`, '--start-timeout=8000']);
+    assert.equal(started.code, 0, `启动应成功，实际 ${started.code}：${started.text.slice(0, 200)}`);
+    const status = await runCli(['status', `--root=${root}`]);
+    assert.equal(status.json?.internalPort, base, `内部端口应为 ${base}`);
+    await runCli(['stop', `--root=${root}`]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(kernel.dir, { recursive: true, force: true });
+  }
+});
+
+test('--lines=0 被拒 (exit 2)', async () => {
+  // 来源: verify-daemon.mjs:L348
+  const root = newRoot('logs');
+  try {
+    const result = await runCli(['logs', `--root=${root}`, '--lines=0']);
+    assert.equal(result.code, 2, `应 exit 2，实际 ${result.code}`);
+    assert.match(result.text, /无效的 lines/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('内核不存在时启动失败且不留状态文件', async () => {
+  // 来源: verify-daemon.mjs:L353
+  const root = newRoot('missing');
+  try {
+    const result = await runCli(['run', `--root=${root}`, '--port=0', '--kernel=/nonexistent/chrome', '--idle-ms=3000']);
+    assert.notEqual(result.code, 0);
+    assert.ok(!existsSync(join(root, 'service.json')), '失败时不得留下状态文件');
+    assert.match(result.text, /不存在/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('内核不可执行时启动失败且不留状态文件', async () => {
+  // 来源: verify-daemon.mjs:L364 —— 可执行位校验必须在 spawn 之前做
+  const kernel = makeFakeKernel();
+  const root = newRoot('notexec');
+  try {
+    chmodSync(kernel.file, 0o644);
+    const result = await runCli(['run', `--root=${root}`, '--port=0', `--kernel=${kernel.file}`, '--start-timeout=1500', '--idle-ms=3000']);
+    assert.notEqual(result.code, 0);
+    assert.ok(!existsSync(join(root, 'service.json')), '失败时不得留下状态文件');
+    assert.match(result.text, /不可执行/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(kernel.dir, { recursive: true, force: true });
+  }
+});
+
+test('内核未就绪时启动失败（不静默成功）', async () => {
+  // 来源: verify-daemon.mjs:L378 —— 内起来了但 CDP 永不就绪，必须报失败
+  const kernel = makeFakeKernel();
+  const root = newRoot('stuck');
+  // 换成「起得来但永远不监听 CDP」的内核
+  const stuckKernel = join(kernel.dir, 'stuck-kernel.cjs');
+  writeFileSync(stuckKernel, `#!/usr/bin/env node\nprocess.env.FAKE_KERNEL_PID_FILE && require('node:fs').writeFileSync(process.env.FAKE_KERNEL_PID_FILE, String(process.pid));\nsetInterval(() => {}, 1000);\n`);
+  chmodSync(stuckKernel, 0o755);
+  const pidFile = join(root, 'kernel.pid');
+  try {
+    const result = await runCli(
+      ['run', `--root=${root}`, '--port=0', `--kernel=${stuckKernel}`, '--start-timeout=1500', '--idle-ms=3000', `--internal-port-base=${nextPortBase()}`],
+      { env: { FAKE_KERNEL_PID_FILE: pidFile } },
+    );
+    assert.notEqual(result.code, 0, '未就绪必须失败');
+    assert.match(result.text, /未就绪/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(kernel.dir, { recursive: true, force: true });
+  }
+});
+
+test('启动失败后不留孤儿内核', async () => {
+  // 来源: verify-daemon.mjs:L379
+  const kernel = makeFakeKernel();
+  const root = newRoot('orphan');
+  const stuckKernel = join(kernel.dir, 'stuck-kernel.cjs');
+  writeFileSync(stuckKernel, `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(process.env.FAKE_KERNEL_PID_FILE, String(process.pid));\nsetInterval(() => {}, 1000);\n`);
+  chmodSync(stuckKernel, 0o755);
+  const pidFile = join(root, 'kernel.pid');
+  try {
+    await runCli(
+      ['run', `--root=${root}`, '--port=0', `--kernel=${stuckKernel}`, '--start-timeout=1500', '--idle-ms=3000', `--internal-port-base=${nextPortBase()}`],
+      { env: { FAKE_KERNEL_PID_FILE: pidFile } },
+    );
+    assert.ok(existsSync(pidFile), '假内核应已启动并写下 pid');
+    const kernelPid = Number(readFileSync(pidFile, 'utf8'));
+    let alive = true;
+    try {
+      process.kill(kernelPid, 0);
+    } catch {
+      alive = false;
+    }
+    assert.equal(alive, false, `启动失败后内核（pid ${kernelPid}）必须被收走`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(kernel.dir, { recursive: true, force: true });
+  }
+});
+
+test('启动失败后不留状态文件', async () => {
+  // 来源: verify-daemon.mjs:L380
+  const kernel = makeFakeKernel();
+  const root = newRoot('nofile');
+  const stuckKernel = join(kernel.dir, 'stuck-kernel.cjs');
+  writeFileSync(stuckKernel, `#!/usr/bin/env node\nsetInterval(() => {}, 1000);\n`);
+  chmodSync(stuckKernel, 0o755);
+  try {
+    await runCli(['run', `--root=${root}`, '--port=0', `--kernel=${stuckKernel}`, '--start-timeout=1200', '--idle-ms=3000', `--internal-port-base=${nextPortBase()}`]);
+    assert.ok(!existsSync(join(root, 'service.json')), '启动失败后不得留状态文件');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(kernel.dir, { recursive: true, force: true });
+  }
+});
+
+// ── 5. stop 身份校验与 restart ──────────────────────────────────────────────
+
+test('stop 身份校验：拒绝杀不匹配的进程', async () => {
+  // 来源: verify-daemon.mjs:L396 —— pid 会被复用，命令对不上就不许动手
+  const root = newRoot('stop-guard');
+  const dummy = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  try {
+    writeFileSync(
+      join(root, 'service.json'),
+      JSON.stringify({ supervisorPid: dummy.pid, browserPid: dummy.pid, port: 1, internalPort: 9300, listening: true, token: 'x' }),
+      { mode: 0o600 },
+    );
+    const refused = await runCli(['stop', `--root=${root}`]);
+    assert.equal(refused.code, 1, `应 exit 1，实际 ${refused.code}`);
+    assert.equal(refused.json?.refused, true);
+    assert.match(refused.json?.reason ?? '', /身份校验未通过/);
+    let dummyAlive = true;
+    try {
+      process.kill(dummy.pid, 0);
+    } catch {
+      dummyAlive = false;
+    }
+    assert.equal(dummyAlive, true, '被拒绝时不得杀任何进程');
+  } finally {
+    try {
+      dummy.kill('SIGKILL');
+    } catch {
+      /* 已被强制清理 */
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('stop --force 可强制清理', async () => {
+  // 来源: verify-daemon.mjs:L398
+  const root = newRoot('stop-force');
+  const dummy = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  try {
+    writeFileSync(
+      join(root, 'service.json'),
+      JSON.stringify({ supervisorPid: dummy.pid, browserPid: dummy.pid, port: 1, internalPort: 9300, listening: true, token: 'x' }),
+      { mode: 0o600 },
+    );
+    const forced = await runCli(['stop', `--root=${root}`, '--force']);
+    assert.equal(forced.code, 0, `应 exit 0，实际 ${forced.code}`);
+    assert.equal(forced.json?.stopped, true);
+    assert.ok(!existsSync(join(root, 'service.json')), '强制清理后状态文件应被删掉');
+  } finally {
+    try {
+      dummy.kill('SIGKILL');
+    } catch {
+      /* 已退出 */
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('restart 前置：隔离实例可启动', async () => {
+  // 来源: verify-daemon.mjs:L413
+  const kernel = makeFakeKernel();
+  const root = newRoot('restart-pre');
+  try {
+    const started = await runCli(['start', `--root=${root}`, '--port=0', '--idle-ms=120000', `--kernel=${kernel.file}`, '--start-timeout=8000']);
+    assert.equal(started.code, 0, `应启动成功：${started.text.slice(0, 200)}`);
+    assert.equal(started.json?.started, true);
+    await runCli(['stop', `--root=${root}`]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(kernel.dir, { recursive: true, force: true });
+  }
+});
+
+test('restart 真的停旧起新（F23）', async () => {
+  // 来源: verify-daemon.mjs:L423 —— 曾出现「只停不起」：停掉后直接退出
+  const kernel = makeFakeKernel();
+  const root = newRoot('restart');
+  try {
+    const started = await runCli(['start', `--root=${root}`, '--port=0', '--idle-ms=120000', `--kernel=${kernel.file}`, '--start-timeout=8000']);
+    assert.equal(started.code, 0);
+    const tokenBefore = JSON.parse(readFileSync(join(root, 'service.json'), 'utf8')).token;
+    const restarted = await runCli(['restart', `--root=${root}`, '--port=0', '--idle-ms=120000', `--kernel=${kernel.file}`, '--start-timeout=8000']);
+    assert.equal(restarted.code, 0, `restart 应成功：${restarted.text.slice(0, 200)}`);
+    assert.equal(restarted.json?.restarted, true);
+    assert.equal(restarted.json?.stopped, true);
+    assert.equal(restarted.json?.started, true);
+    const tokenAfter = JSON.parse(readFileSync(join(root, 'service.json'), 'utf8')).token;
+    assert.notEqual(tokenAfter, tokenBefore, 'restart 后 token 必须换新');
+    const stopped = await runCli(['stop', `--root=${root}`]);
+    assert.equal(stopped.code, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(kernel.dir, { recursive: true, force: true });
+  }
+});
+
+// ── 以下条目需要真浏览器或更长的观察窗口，保持 todo ─────────────────────────
+
+test.todo('CDP WebSocket 空闲 11s 后仍可用（F20，真正长连接路径）');   // 来源: verify-daemon.mjs:L252 —— 需要真 CDP WebSocket 端点
+test.todo('两个隔离上下文（不同 browserContextId）');   // 来源: verify-daemon.mjs:L266 —— 需要真浏览器
 test.todo('上下文 A 能写 cookie');   // 来源: verify-daemon.mjs:L269
 test.todo('上下文 B 看不到 A 的 cookie（隔离生效）');   // 来源: verify-daemon.mjs:L270
 test.todo('页面真实渲染');   // 来源: verify-daemon.mjs:L272
 test.todo('隔离上下文测试');   // 来源: verify-daemon.mjs:L275
-test.todo('浏览器被杀后自动重启');   // 来源: verify-daemon.mjs:L292
-test.todo('重启后代理仍可用（自动改指向）');   // 来源: verify-daemon.mjs:L293
-test.todo('空闲后自动退出');   // 来源: verify-daemon.mjs:L298
-test.todo('退出后清理状态文件');   // 来源: verify-daemon.mjs:L299
-test.todo('退出后端口释放');   // 来源: verify-daemon.mjs:L300
-test.todo('越界 --port 被配置校验拒绝 (exit 2)');   // 来源: verify-daemon.mjs:L329
-test.todo('--internal-port-base 覆盖默认 9300');   // 来源: verify-daemon.mjs:L344
-test.todo('--lines=0 被拒 (exit 2)');   // 来源: verify-daemon.mjs:L348
-test.todo('内核不存在时启动失败且不留状态文件');   // 来源: verify-daemon.mjs:L353
-test.todo('内核不可执行时启动失败且不留状态文件');   // 来源: verify-daemon.mjs:L364
-test.todo('内核未就绪时启动失败（不静默成功）');   // 来源: verify-daemon.mjs:L378
-test.todo('启动失败后不留孤儿内核');   // 来源: verify-daemon.mjs:L379
-test.todo('启动失败后不留状态文件');   // 来源: verify-daemon.mjs:L380
-test.todo('stop 身份校验：拒绝杀不匹配的进程');   // 来源: verify-daemon.mjs:L396
-test.todo('stop --force 可强制清理');   // 来源: verify-daemon.mjs:L398
-test.todo('stop 身份校验（仅 linux 有 /proc）');   // 来源: verify-daemon.mjs:L405
-test.todo('restart 前置：隔离实例可启动');   // 来源: verify-daemon.mjs:L413
-test.todo('restart 真的停旧起新（F23）');   // 来源: verify-daemon.mjs:L423
-test.todo('restart 后 token 换新');   // 来源: verify-daemon.mjs:L424
-test.todo('restart 后的实例可正常 stop');   // 来源: verify-daemon.mjs:L426
+test.todo('stop 身份校验（仅 linux 有 /proc）');   // 来源: verify-daemon.mjs:L405 —— 非 linux 分支，本机是 linux

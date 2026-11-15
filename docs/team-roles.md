@@ -10,6 +10,7 @@
 | **Lead（契约与验收）** | `lead` | 定内部契约、拆任务、**自主验收**、用插件提交推送、跨域裁决 | `docs/**`、`test/spec/**`、`package.json`、`README.md` | 不写实现代码（例外：验收中发现的明确小 bug，且对应成员不可用时） |
 | **能力层** | `impl-core` | 守护进程、回环代理、驱动适配、会话与标签、页面能力、观测、`browsersvc` CLI | `lib/core/**`、`bin/browsersvc.mjs` | 不碰工具声明与两张协议壳；不 commit / 不 push |
 | **协议面** | `impl-surface` | 16 个工具声明（schema + run 薄壳）、MCP server（stdio / `--http`）、HTTP `/api/v1/*`、`buildToolTable` | `lib/tools/**`、`lib/mcp/**`、`lib/http/**`、`lib/index.js`、`bin/mcp-browser.mjs` | 不碰 core 与 `browsersvc`；不 commit / 不 push |
+| **共享件（Lead 把关）** | 由 Lead 指派实现、Lead 验收 | `lib/shared/**`：复制级复用（单文件自包含、零本项目 import、拷走能跑） | 当前只有 `detect-browser-kernel.mjs`（内核探测）与后续 `opslog-tail`、`geometry` | 实现成员要改这里先报 Lead；**一旦引入本项目 import 就不合格** |
 
 ## 二、预留角色（不现在派，触发条件写明）
 

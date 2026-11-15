@@ -47,6 +47,9 @@ export async function run(args, { ctx, config, log }) { … }        // 返回�
 | `BROWSER_CHALLENGE_BLOCKED` | 当前页有人机校验（不是错误，是状态；仅在该工具语义需要时返回） |
 | `BROWSER_ROUTE_NOT_FOUND` | HTTP 路由不存在（404；响应体不含任何内部路径） |
 | `BROWSER_INTERNAL` | 未分类内部错误的兜底（HTTP 500 / 工具 `ok:false`）；message 必须带可定位线索 |
+| `BROWSER_UNAUTHORIZED` | 缺凭据或 token 不符（HTTP 401） |
+| `BROWSER_FORBIDDEN` | 来源不允许，例如非回环地址（HTTP 403） |
+| `BROWSER_METHOD_NOT_ALLOWED` | 路由存在但方法不对（HTTP 405）；**不复用 404 的码** |
 
 ### 1.3 三个贯穿语义
 
@@ -209,6 +212,8 @@ properties: {
 ```
 
 写值走**原生 setter + input/change 事件**（React/Vue 受控组件才生效）。
+
+**`set_value` 的语义是「替换」不是「追加」**（实测踩过）：给了 `value` 就必须把控件值**设置成** `value`，不是在其后插入。若实现走的是「聚焦后逐字输入」，必须先清空再输入，否则会得到 `abc` + `hello` = `abchello` 这种结果。`clear: true` 仅用于「需要先触发清空事件再写」的场景（如某些富文本编辑器），默认 `false` 不改变「替换」语义。
 
 ### 2.11 `browser_eval` — 页面内求值
 

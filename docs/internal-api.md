@@ -47,6 +47,12 @@ driver                                                 ← lib/core/driver/*：�
 export async function createService({ config, log })   // 幂等：重复调用返回同一实例
 ```
 
+**`log` 的形状（定死）**：是**函数**，签名 `log(message: string, level?: 'info' | 'warn' | 'error')`，默认 `info`。
+
+- 不接受对象形态（`{ info, warn }`）——两种形态并存就是下一个分叉源；
+- 调用方（bin、协议壳、测试）一律传函数；不想打日志就传 `() => {}`；
+- 借用 `log?.('msg')` 的可选调用也要保持函数语义（不要改成 `log?.info?.('msg')`）。
+
 ```js
 {
   daemon:  { ensure(), status(), stop() },
@@ -82,7 +88,7 @@ export async function createService({ config, log })   // 幂等：重复调用�
 | `a11y` | 无障碍树 | **本次新增** |
 | `read` | content / markdown / extract / value | `mode` 分派 |
 | `click` / `type` / `setValue` | 指针、键盘、表单 | |
-| `eval` | 页面内求值（CDP `Runtime.evaluate`，不用 JS eval） | |
+| `evaluate` | 页面内求值（CDP `Runtime.evaluate`，不用 JS eval） | 方法名用 `evaluate` 而非 `eval`：既是更准确的名字，也避免安全规则把「对象上的方法简写」误判成危险函数调用 |
 | `wait` | 条件等待 | |
 | `challenge` | 人机校验检测 | **本次新增** |
 | `input` | 原始输入转发（down/up/move/wheel/text/key） | **本次新增**，供 HTTP `.../input` 路由；内部等价 CDP `Input.dispatch*` |
@@ -173,7 +179,19 @@ export LD_LIBRARY_PATH="<…>/pwviewer/lib/usr/lib/x86_64-linux-gnu"     # 缺 l
 export FONTCONFIG_FILE="<…>/fonts/fonts.conf"                          # 缺它内核会 FATAL(SIGTRAP) 崩
 ```
 
-**三个坑**：① 缺 `LD_LIBRARY_PATH` → `error while loading shared libraries`；② 缺 `FONTCONFIG_FILE` → 启动能过、一渲染就 `FATAL: SkFontMgr_FontConfigInterface Not implemented` 然后内核崩、上下文立刻失效（表现为「open 成功但下一步就 has been closed」）；③ `/tmp` 是 **noexec**，自测用的假内核必须放可执行目录（如 `/var/tmp`、`/dev/shm`）。
+**三个坑**：① 缺 `LD_LIBRARY_PATH` → `error while loading shared libraries`；② 缺 `FONTCONFIG_FILE` → 启动能过、一渲染就 `FATAL: SkFontMgr_FontConfigInterface Not implemented` 然后内核崩、上下文立刻失效（表现为「open 成功但下一步就 has been closed」）；③ 有些挂载是 **noexec**（`/tmp` 常是），内核放上去 spawn 不了。
+
+### 4.3 可执行目录的探测（零硬编码候选）
+
+noexec 的存在意味着「探测可执行目录」是真实需求，但**不能靠写死 `/var/tmp`、`/dev/shm` 之类的候选名单**去猜——换台机器名单就错，且它把别人的目录布局固化进了代码。
+
+正确做法（三段，且**每段都要实测**）：
+
+1. **显式入口**：`MCP_BROWSER_TEST_EXEC_DIR`（唯一由用户指定的通道）。
+2. **从系统信息推导**（不是名单）：`dirname(process.execPath)`（node 所在目录必然可执行）、`os.tmpdir()`、`os.homedir()`。
+3. **实测判定**：对每个目录「写一个极小的探测文件 → 置可执行位 → `spawn` 跑一次」，跑通才算候选可用；跑不通就换下一个，全失败则如实报错并提示用环境变量指定。
+
+同理，测试里需要「绝对路径」做 fixture 时，用 `mkdtemp()` 拿真实临时目录拼接，**不要写死 `/srv/...` 这类假路径**；断言「不泄漏绝对路径」时也比对该临时目录前缀。
 
 ## 5. 观测日志（性能要求）
 

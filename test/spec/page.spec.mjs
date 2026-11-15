@@ -5,7 +5,11 @@
  * 现在是 test.todo：实现到哪条，就把那条改成真断言并删掉 todo。
  * 判定标准请照抄原断言的语义，不要"差不多就行"——这些是历史缺陷换来的。
  */
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { test } from 'node:test';
+
+import { detectKernels } from '../../lib/shared/detect-browser-kernel.mjs';
 
 test.todo('id 与配置一致');   // 来源: verify-provider.mjs:L143
 test.todo('available() 为真');   // 来源: verify-provider.mjs:L144
@@ -17,7 +21,72 @@ test.todo('execute 页面异常 → ok:false/exception');   // 来源: verify-pr
 test.todo('execute 超时被中断（不抛错）');   // 来源: verify-provider.mjs:L183
 test.todo('页面线程被占死时自动重建标签页');   // 来源: verify-provider.mjs:L184
 test.todo('卡死恢复后同一会话仍可用');   // 来源: verify-provider.mjs:L186
-test.todo('snapshot 返回 url/title/elements');   // 来源: verify-provider.mjs:L193
+/**
+ * L3（真浏览器）：snapshot 在真实页面上能返回 elements。
+ *
+ * 为什么单独抽出来：`Runtime.callFunctionOn` 缺 objectId 的 bug 就藏在这条路径上——
+ * 无参分支（Runtime.evaluate）一直是对的，带参/注入脚本分支全挂。
+ *
+ * 门槛（不满足就 skip 并写明原因，不把"没环境"变成"失败"，也不放宽断言）：
+ *  - 有可用内核：MCP_BROWSER_CHROME / MCP_BROWSER_WRAPPER 或 PATH 里能找到；
+ *  - driver 可加载（装了 playwright-core/playwright）；
+ *  - 内核能活过一个最小页面（有些机器缺字体时 chrome 会 SIGTRAP 崩掉，那是环境不是实现）。
+ */
+const L3_KERNEL = detectKernels(process.env, existsSync)[0] ?? null;
+const L3_PLAYWRIGHT = await (async () => {
+  for (const name of ['playwright-core', 'playwright']) {
+    try {
+      await import(name);
+      return true;
+    } catch { /* 试下一个 */ }
+  }
+  return false;
+})();
+const L3_SKIP = !L3_KERNEL
+  ? '本机没有可用内核（设 MCP_BROWSER_CHROME 或用 wrapper）'
+  : (!L3_PLAYWRIGHT ? 'driver 不可加载（未安装 playwright-core/playwright）' : false);
+
+async function withRealPage(run) {
+  const http = await import('node:http');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createService } = await import('../../lib/core/index.js');
+  const { resolveConfig } = await import('../../lib/core/config.mjs');
+  // 页面内容保持 ASCII：CJK 字体缺失会连带影响渲染，不该让语言成为断言前提
+  const server = http.createServer((_req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end('<!doctype html><title>L3</title><h1>Heading</h1><a href="/next" id="lnk">link</a><button id="b">Button</button><input id="i" placeholder="input"><input id="name" value="abc">');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}/`;
+  const root = mkdtempSync(join(tmpdir(), 'mcpb-page-'));
+  const service = await createService({
+    config: resolveConfig({ root, kernel: L3_KERNEL.path, port: 0, idleMs: 600000, startTimeoutMs: 30000 }, process.env),
+  });
+  try {
+    await run({ service, origin });
+  } finally {
+    await service.daemon.stop().catch(() => {});
+    await service.close().catch(() => {});
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('snapshot 返回 url/title/elements', { skip: L3_SKIP || undefined }, async () => {
+  // 来源: verify-provider.mjs:L193 —— 真浏览器上必须给出非空 elements 与正确的 url/title
+  await withRealPage(async ({ service, origin }) => {
+    const { ctx } = await service.sessions.open({});
+    await service.page.navigate({ ctx }, { action: 'goto', url: origin });
+    const snap = await service.page.snapshot({ ctx }, {});
+    assert.equal(snap.url, origin);
+    assert.equal(snap.title, 'L3');
+    assert.ok(Array.isArray(snap.elements) && snap.elements.length > 0, 'elements 不应为空数组');
+    const first = snap.elements[0];
+    for (const key of ['ref', 'kind', 'label', 'selector', 'x', 'y']) assert.ok(key in first, `元素缺字段 ${key}`);
+  });
+});
 test.todo('snapshot 覆盖 button/link/input/select');   // 来源: verify-provider.mjs:L194
 test.todo('snapshot 元素带 ref/selector/坐标');   // 来源: verify-provider.mjs:L195
 test.todo('a11y 返回节点与 role');   // 来源: verify-provider.mjs:L197
@@ -33,7 +102,19 @@ test.todo('waitFor 超时返回 ready:false');   // 来源: verify-provider.mjs:
 test.todo('waitFor url 命中');   // 来源: verify-provider.mjs:L219
 test.todo('click by text 触发页面行为');   // 来源: verify-provider.mjs:L224
 test.todo('type 写入输入框');   // 来源: verify-provider.mjs:L227
-test.todo('setValue 返回 method=input 与 value');   // 来源: verify-provider.mjs:L229
+test('setValue 返回 method=input 与 value', { skip: L3_SKIP || undefined }, async () => {
+  // 来源: verify-provider.mjs:L229
+  // 重点：契约要求**替换**语义（真机上曾出现"追加"）。
+  await withRealPage(async ({ service, origin }) => {
+    const { ctx } = await service.sessions.open({});
+    await service.page.navigate({ ctx }, { action: 'goto', url: origin });
+    const result = await service.page.setValue({ ctx }, { target: { by: 'css', value: '#name' }, value: 'hello' });
+    assert.equal(result.method, 'input');
+    assert.equal(result.value, 'hello', '原值 abc 必须被替换成 hello（不是 abchello）');
+    const readBack = await service.page.read({ ctx }, { mode: 'value', target: { by: 'css', value: '#name' } });
+    assert.equal(readBack.value, 'hello');
+  });
+});
 test.todo('setValue 支持 contenteditable');   // 来源: verify-provider.mjs:L231
 test.todo('check 勾选复选框');   // 来源: verify-provider.mjs:L233
 test.todo('getValue 读回 checked');   // 来源: verify-provider.mjs:L235

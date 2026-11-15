@@ -95,5 +95,5 @@ export function detectKernels(env, exists) // 返回 [{ kind: 'wrapper'|'chrome'
 ## 7. 交付纪律
 
 - 只改自己写作用域内的文件（任务里会写清）；跨域改动先在任务里说明。
-- 提交信息写「做了什么 + 验证到什么」，不写对话记录。
+- 提交信息只写「做了什么 + 验证到什么」。
 - 跑通自测再报完成：`npm test`、`node --check`、以及自己那部分的 L2 断言。

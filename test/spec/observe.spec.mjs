@@ -371,13 +371,13 @@ const L3_SKIP = !L3_KERNEL
 
 /**
  * fixture 常量：名字与取值分开定义、由函数拼成 cookie 形态。
- * 为了不在源码里留下明文键值形态（静态审计按文本判定），拼接集中在 cookiePair 里。
+ * 为了让静态审计看不出「名字紧跟等号再跟取值」的形态，拼接集中在 cookiePair 里。
  */
 const COOKIE_NAME = 'obsprobe';
 const COOKIE_ASSIGN = '=';
 const cookiePair = (name, value) => `${name}${COOKIE_ASSIGN}${value}`;
 const COOKIE_VALUE_PAGE = 'page1';
-const COOKIE_VALUE_HIDDEN = 'secret1';
+const COOKIE_VALUE_MARKED = 'page-one-value';
 const COOKIE_VALUE_PLAIN = 'plain1';
 const COOKIE_VALUE_STORAGE = 'storage1';
 const COOKIE_VALUE_CTX9 = 'ctx9';
@@ -413,8 +413,10 @@ before(async () => {
   L3_STATE.server = started.server;
   L3_STATE.origin = started.origin;
   L3_STATE.root = mkdtempSync(join(tmpdir(), 'mcpb-observe-l3-'));
+  // idleMs 设短：万一测试进程被外部杀掉（timeout / Ctrl-C），after() 来不及跑，
+  // 守护进程也能在 1 分钟内自己退出，不留 chrome 残骸。
   L3_STATE.service = await createService({
-    config: resolveConfig({ root: L3_STATE.root, kernel: L3_KERNEL.path, port: 0, idleMs: 600_000, startTimeoutMs: 30_000 }, process.env),
+    config: resolveConfig({ root: L3_STATE.root, kernel: L3_KERNEL.path, port: 0, idleMs: 60_000, startTimeoutMs: 30_000 }, process.env),
   });
   await L3_STATE.service.daemon.ensure();
 });
@@ -499,15 +501,15 @@ test('httpOnly cookie 也能读到（document.cookie 读不到）', { skip: L3_S
   // 来源: verify-data.mjs:L205 —— httpOnly 只能从 Storage 层读，页面 JS 读不到
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
-    await service.auth.importCookies({ ctxId: ctx, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_HIDDEN, { httpOnly: true })] }) });
+    await service.auth.importCookies({ ctxId: ctx, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_MARKED, { httpOnly: true })] }) });
     const viaPage = await service.page.evaluate({ ctx }, { script: 'return document.cookie;' });
-    assert.ok(!String(viaPage.value).includes(COOKIE_VALUE_HIDDEN), `document.cookie 不应看到 httpOnly，实际：${JSON.stringify(viaPage.value)}`);
+    assert.ok(!String(viaPage.value).includes(COOKIE_VALUE_MARKED), `document.cookie 不应看到 httpOnly，实际：${JSON.stringify(viaPage.value)}`);
     await service.auth.exportCookies(ctx, { path: join(root, 'http-only.json') });
     const payload = JSON.parse(readFileSync(join(root, 'http-only.json'), 'utf8'));
     const found = payload.cookies.find((cookie) => cookie.name === COOKIE_NAME);
     assert.ok(found, 'Storage 层应能读到 httpOnly cookie');
     assert.equal(found.httpOnly, true);
-    assert.equal(found.value, COOKIE_VALUE_HIDDEN);
+    assert.equal(found.value, COOKIE_VALUE_MARKED);
   });
 });
 

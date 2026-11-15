@@ -15,6 +15,18 @@
 | 错误码缺 404 与兜底 | 定名 `BROWSER_ROUTE_NOT_FOUND`（HTTP 404）与 `BROWSER_INTERNAL`（兜底 500），共 **17 个**（见 §3） |
 | 工具 `run` 第二参里含宿主 `ctx` | **主包没有宿主上下文**（它不是 DSH 插件）。签名定死 `run(args, { service, config, log })`，**不含 `ctx`**，同名歧义随之消失 |
 
+### 0.1 第二批裁决（2026-11-15 22:45，实现完成后的 6 个新缺口）
+
+| 缺口 | 裁决 |
+|---|---|
+| `daemon.status()` 缺 `maxTabs`/`downloadDir`/`captureConsole`/`captureNetwork` | **不进 status()**：status 只放运行时状态，配置类字段由新增的 `service.config().snapshot()` 提供（见 §2）。协议层 `/state` 组装时合并两者，**不得在 status 里塞 null 占位** |
+| 401/403 没有对应错误码 | 定名 `BROWSER_UNAUTHORIZED`（401）与 `BROWSER_FORBIDDEN`（403） |
+| 405 复用 `BROWSER_ROUTE_NOT_FOUND` | **不许复用**（语义不同）。新增 `BROWSER_METHOD_NOT_ALLOWED`（405） |
+| `/mcp` 挂在根路径 | **改到 `/api/v1/mcp`**：所有对外端点统一版本前缀，根路径不再有第二套 |
+| `page.screenshot` 缺 `quality` 等取帧参数 | **补进 §2.3**：`quality` / `maxWidth` / `maxHeight` / `fullPage` / `format` / `savePath`，与 HTTP query 一一对应 |
+| `createService({ config: {} })` 顶掉默认解析 | 语义定死：**`config` 省略或为空对象 ⇒ 能力层自行解析**（`config` 有键才视为覆盖）。实现由 core 负责，调用方（bin、协议壳）不需要先 resolveConfig |
+| **内核探测模块的归属** | 抽到 **`lib/shared/detect-browser-kernel.mjs`**（见 §4），`lib/core/daemon/kernel.mjs` 不再保留同名实现 |
+
 ## 1. 分层与调用链（硬约束）
 
 ```
@@ -43,6 +55,7 @@ export async function createService({ config, log })   // 幂等：重复调用�
   page:    { navigate, snapshot, a11y, read, click, type, setValue, eval, wait, challenge, input, screenshot, download },
   observe: { append(kind, entry), read(kind, { lines }), clear(kind, { keep }) },
   auth:    { exportCookies(ctxId, { path }), importCookies({ path, ctxId, url }) },
+  config:  { snapshot() },          // 生效配置的只读快照（见 §2.3），协议层 /state 用它补配置类字段
   close()
 }
 ```
@@ -84,7 +97,7 @@ daemon.status() → {
   pid: number | null,            // 守护进程 pid
   browserPid: number | null,     // 内核 pid
   port: number | null,           // 对外代理端口（HTTP 面与 MCP --http 都走它）
-  internalPort: number | null,   // 内核监听的内部端口（不得对外）
+  internalPort: number | null,   // 内核监听端口；只保证「绑定回环」，不承诺同机不可直连（见 §4.1）
   token: string | null,          // ★ 字段名固定为 token；HTTP 面用它校验 Bearer
   kernel: string, kernelKind: 'wrapper' | 'chrome',
   browserVersion: string | null,
@@ -100,11 +113,19 @@ sessions.get(ctxId)          → { ctx, tabs: [...], active } | null
 tabs.open(ctxId)             → { ctx, tab: 't2' }
 tabs.list(ctxId)             → [{ tab: 't1', url, title, active: true }]
 
-page.screenshot(ctxRef, { savePath? , ... }) → {
+page.screenshot(ctxRef, { savePath?, format?, fullPage?, quality?, maxWidth?, maxHeight? }) → {
   format: 'png' | 'jpeg', mimeType: string, width: number, height: number,
   data?: string,   // base64，仅在未给 savePath 时给
   path?: string,   // 仅在给了 savePath 时给
   bytes?: number
+}
+
+// 生效配置的只读快照：与 daemon.status() 分开放，避免"运行时状态"与"配置"互相污染
+service.config().snapshot() → {
+  root: string, port: number, idleMs: number, maxTabs: number,
+  downloadDir: string,          // 协议层对外只回 basename
+  captureConsole: boolean, captureNetwork: boolean,
+  viewport: { width: number, height: number }
 }
 
 page.read(ctxRef, { mode: 'extract', fields }) → { items: Array<Record<string, string | null>> }
@@ -118,19 +139,41 @@ page.read(ctxRef, { mode: 'extract', fields }) → { items: Array<Record<string,
 
 - 能力层抛 `BrowserError`（带 `code`）；工具层与协议层收敛成上面这个对象，**都不得向上抛异常**。
 - 错误信息**不得出现绝对路径**（内部路径只进日志）。
-- 错误码清单（与 `contract-proposal.md` §1.2 必须逐字一致）：`BROWSER_DAEMON_DOWN`、`BROWSER_CONTEXT_UNKNOWN`、`BROWSER_TAB_UNKNOWN`、`BROWSER_TAB_LIMIT`、`BROWSER_TARGET_INVALID`、`BROWSER_TARGET_NOT_FOUND`、`BROWSER_NAV_BLOCKED`、`BROWSER_NAV_FAILED`、`BROWSER_TIMEOUT`、`BROWSER_PAGE_WEDGED`、`BROWSER_EVAL_FAILED`、`BROWSER_SAVE_BLOCKED`、`BROWSER_SCREENSHOT_FAILED`、`BROWSER_DOWNLOAD_FAILED`、`BROWSER_CHALLENGE_BLOCKED`、**`BROWSER_ROUTE_NOT_FOUND`**（HTTP 404）、**`BROWSER_INTERNAL`**（兜底 500）。
+- 错误码清单（与 `contract-proposal.md` §1.2 必须逐字一致，共 **20 个**）：`BROWSER_DAEMON_DOWN`、`BROWSER_CONTEXT_UNKNOWN`、`BROWSER_TAB_UNKNOWN`、`BROWSER_TAB_LIMIT`、`BROWSER_TARGET_INVALID`、`BROWSER_TARGET_NOT_FOUND`、`BROWSER_NAV_BLOCKED`、`BROWSER_NAV_FAILED`、`BROWSER_TIMEOUT`、`BROWSER_PAGE_WEDGED`、`BROWSER_EVAL_FAILED`、`BROWSER_SAVE_BLOCKED`、`BROWSER_SCREENSHOT_FAILED`、`BROWSER_DOWNLOAD_FAILED`、`BROWSER_CHALLENGE_BLOCKED`、`BROWSER_ROUTE_NOT_FOUND`（404）、`BROWSER_INTERNAL`（兜底 500）、**`BROWSER_UNAUTHORIZED`**（401）、**`BROWSER_FORBIDDEN`**（403）、**`BROWSER_METHOD_NOT_ALLOWED`**（405）。
 
-## 4. 内核探测（零写死）
+## 4. 内核探测（独立自包含模块，零写死）
+
+放在 **`lib/shared/detect-browser-kernel.mjs`**，理由：它只依赖 `node:fs` / `node:path`，**拷到任何 Node 项目都能跑**——正合 `lib/shared/` 的判据（复制级复用）。
 
 ```js
-// lib/core/daemon/kernel.mjs
-export function detectKernels(env, exists)  // → [{ kind: 'wrapper'|'chrome', path, source: 'env'|'config'|'install'|'path' }]
+// lib/shared/detect-browser-kernel.mjs
+export const PATH_KERNEL_NAMES   // PATH 扫描用的 6 个常见名
+export function detectKernels(env, exists, configFile)  // → [{ kind: 'wrapper'|'chrome', path, source }]
+export function assertExecutable(path)                  // 存在 → 是文件 → X_OK，否则抛人话错误
 ```
 
-顺序固定：`env(MCP_BROWSER_CHROME / MCP_BROWSER_WRAPPER)` → 配置文件 `kernel`/`wrapper` → **从 `process.execPath` 推导安装根**（`<install>/bin/node` ⇒ 找 `<install>/.browser/chrome-headless-shell`）→ `PATH` 扫描（`chrome-headless-shell`/`google-chrome`/`google-chrome-stable`/`chromium`/`chromium-browser`/`msedge`）→ 为空则报错并给安装建议。
+**自包含约束**（会被验收检查）：该文件**不得 import 本项目任何模块**，只允许 `node:` 内置。`KERNEL_HINT` 这类提示文案也留在它内部（或由调用方传入），不要反向依赖 `lib/core/config.mjs`。
+
+顺序固定：`env(MCP_BROWSER_CHROME / MCP_BROWSER_WRAPPER)` → 配置文件 `kernel`/`wrapper` → **从 `process.execPath` 推导安装根**（`<install>/bin/node` ⇒ 找 `<install>/.browser/chrome-headless-shell`）→ `PATH` 扫描 → 为空则报错并给安装建议。
 
 - **禁止写死任何用户目录**（旧实现写死过 `/home/node/DSH/.browser/…`，属缺陷）。
-- 选定后必须过 `assertExecutable`：存在 → 是文件 → `X_OK`；不满足**直接报错，不降级**。
+- `lib/core/config.mjs` 只负责**调用**它（`import { detectKernels, assertExecutable } from '../shared/detect-browser-kernel.mjs'`），`lib/core/daemon/kernel.mjs` 不再保留同名实现——**同一事实只许一处表达**。
+
+### 4.1 内网隔离的不变量（定死，避免反复讨论）
+
+不变量只有两条：**① 内核只绑 `127.0.0.1`；② 对外只暴露带 Bearer 的代理**。**不承诺「内部端口不可直连」**——内核 CDP 本身监听回环端口、且不带 token，同机进程可直连（旧实现同样如此）。要更强隔离（unix socket / 防火墙），属独立课题，不在本阶段。
+
+### 4.2 本机运行内核需要的两个环境变量（实测）
+
+本机没有系统级 chromium 依赖，用 `/VirtualDSM/DeepSeekHarness` 下现成的一套即可，**不需要装系统库**：
+
+```bash
+export MCP_BROWSER_CHROME="<…>/pwviewer/browsers/chromium_headless_shell-1243/chrome-headless-shell-linux64/chrome-headless-shell"
+export LD_LIBRARY_PATH="<…>/pwviewer/lib/usr/lib/x86_64-linux-gnu"     # 缺 libatk-1.0.so.0 等
+export FONTCONFIG_FILE="<…>/fonts/fonts.conf"                          # 缺它内核会 FATAL(SIGTRAP) 崩
+```
+
+**三个坑**：① 缺 `LD_LIBRARY_PATH` → `error while loading shared libraries`；② 缺 `FONTCONFIG_FILE` → 启动能过、一渲染就 `FATAL: SkFontMgr_FontConfigInterface Not implemented` 然后内核崩、上下文立刻失效（表现为「open 成功但下一步就 has been closed」）；③ `/tmp` 是 **noexec**，自测用的假内核必须放可执行目录（如 `/var/tmp`、`/dev/shm`）。
 
 ## 5. 观测日志（性能要求）
 

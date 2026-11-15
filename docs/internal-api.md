@@ -135,6 +135,10 @@ service.config().snapshot() → {
 }
 
 page.read(ctxRef, { mode: 'extract', fields }) → { items: Array<Record<string, string | null>> }
+
+// 登录态：导出含 origin 级 localStorage（只收真实访问过的 origin；单 origin 200 条/64KB 上限）
+auth.exportCookies(ctxId, { path })      → { count, path, origins: number, truncated: boolean }
+auth.importCookies({ path, ctxId, url }) → { count, ctx, origins: number, skipped: string[] }
 ```
 
 ## 3. 错误形状与错误码（17 个）

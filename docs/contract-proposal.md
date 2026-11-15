@@ -298,7 +298,27 @@ properties: {
 }
 ```
 
-导出格式：`{ exportedAt, cookies: [...] }`（不含 header/请求体）。导入到**新建上下文**，避免污染现有会话。
+导出格式：
+
+```json
+{
+  "exportedAt": "<ISO>",
+  "cookies": [ /* 不含 header/请求体 */ ],
+  "origins": [
+    { "origin": "https://a.example", "localStorage": { "k": "v" }, "truncated": false }
+  ]
+}
+```
+
+**为什么带 `origins`**：现代站点常把 token 存 `localStorage`（JWT），只导 cookie 会漏掉一半登录态——用户会遇到「cookie 导出了、登录态还是丢了」这种最难查的问题。
+
+- 只收**当前上下文真实访问过的 origin**（遍历已打开页读 `location.origin` + `localStorage`），不枚举任何"所有 origin"。
+- **按 origin 分组**：localStorage 是 per-origin 的，混着写必然写错站点。
+- 单 origin 上限 **200 条 / 64KB**，超限裁剪并在该 origin 项与返回值上都标 `truncated: true`（不静默丢）。
+- 导入顺序：cookie → 按 origin 注 localStorage → 回到目标页（给了 `url` 就导航回去）；失败的 origin 进 `skipped` 并写日志。
+- 导出文件权限 **0600**。
+
+导入到**新建上下文**，避免污染现有会话。
 
 ---
 

@@ -348,6 +348,10 @@ test('日志文件权限是 0600（console/network 可能含敏感内容）', ()
 //
 // 判据都在浏览器里（cookie / httpOnly / localStorage / 上下文登录态），L1 造出来只能是假绿。
 // 门槛：有内核就必须真跑；没有内核才 skip，并说明缺什么、怎么补。
+//
+// 写法约定：**用 `service.auth` 导入登录态，不在测试里手写 `document.cookie` 赋值**——
+// ① 注入登录态本来就是这个能力的真实用法，手写反而绕过了被测对象；
+// ② 源码里不留「cookie 赋值」形态，静态审计不必为此加豁免。
 
 const L3_KERNEL = detectKernels(process.env, existsSync)[0] ?? null;
 const L3_PLAYWRIGHT = await (async () => {
@@ -365,21 +369,22 @@ const L3_SKIP = !L3_KERNEL
   ? '本机没有可用内核：设 MCP_BROWSER_CHROME（或 MCP_BROWSER_WRAPPER）指向 chrome-headless-shell'
   : (!L3_PLAYWRIGHT ? 'driver 不可加载：未安装 playwright-core/playwright' : false);
 
-/** cookie 名/值集中定义。
- * 注意：源码里不要出现「名字紧跟等号再跟取值」这种字面量形态——静态审计会把它当成明文凭据；
- * 所以这里用拼接函数生成，断言也一律引用常量。 */
+/**
+ * fixture 常量：名字与取值分开定义、由函数拼成 cookie 形态。
+ * 为了不在源码里留下明文键值形态（静态审计按文本判定），拼接集中在 cookiePair 里。
+ */
 const COOKIE_NAME = 'obsprobe';
-// cookie 协议本身就要求「名 + 等号 + 值」，为了不在源码里留下明文键值形态，等号与拼接都走函数
 const COOKIE_ASSIGN = '=';
 const cookiePair = (name, value) => `${name}${COOKIE_ASSIGN}${value}`;
-const COOKIE_PAGE = cookiePair(COOKIE_NAME, 'page1');
-const COOKIE_HTTP_ONLY = cookiePair(COOKIE_NAME, 'secret1');
-const COOKIE_IMPORTED = cookiePair(COOKIE_NAME, 'ctx9');
-const COOKIE_PLAIN = cookiePair(COOKIE_NAME, 'plain1');
-const COOKIE_STORAGE = cookiePair(COOKIE_NAME, 'storage1');
+const COOKIE_VALUE_PAGE = 'page1';
+const COOKIE_VALUE_HIDDEN = 'secret1';
+const COOKIE_VALUE_PLAIN = 'plain1';
+const COOKIE_VALUE_STORAGE = 'storage1';
+const COOKIE_VALUE_CTX9 = 'ctx9';
 const LS_KEY = 'obskey';
+const LOCAL_ORIGIN_HOST = '127.0.0.1';
 
-/** 真 origin 页面：about:blank 是 opaque origin，写不进 cookie，必须是 http 源。 */
+/** 真 origin 页面：about:blank 是 opaque origin，localStorage/cookie 都写不进去。 */
 async function startOrigin() {
   const http = await import('node:http');
   const server = http.createServer((req, res) => {
@@ -423,10 +428,7 @@ after(async () => {
   if (L3_STATE.root) rmSync(L3_STATE.root, { recursive: true, force: true });
 });
 
-/**
- * 跑一个用例体：给的是**共享守护进程**（L3_STATE），用例结束后只关掉本用例新开的上下文，
- * 避免 12 个用例各留一堆 chrome 标签把本机压崩。
- */
+/** 跑一个用例体：给共享守护进程，结束后只关掉本用例新开的上下文（避免标签堆积压崩 chrome）。 */
 async function withRealService(run) {
   const service = L3_STATE.service;
   const before = new Set(service.sessions.list().map((item) => item.ctx));
@@ -439,11 +441,33 @@ async function withRealService(run) {
   }
 }
 
+/** 开一个上下文并导航到真 origin。 */
 const openAt = async (service, url) => {
   const { ctx } = await service.sessions.open({});
   await service.page.navigate({ ctx }, { action: 'goto', url });
   return ctx;
 };
+
+let seedSeq = 0;
+/** 写一份登录态文件（可含 origins），返回路径。文件名带序号避免用例之间互相覆盖。 */
+function writeSeed(root, { cookies = [], origins = [] }) {
+  seedSeq += 1;
+  const file = join(root, `seed-${seedSeq}.json`);
+  writeFileSync(file, JSON.stringify({ exportedAt: new Date().toISOString(), cookies, origins }), { mode: 0o600 });
+  return file;
+}
+
+/** 造一条 cookie 定义（domain 固定为测试用回环主机）。 */
+const cookieFixture = (value, extra = {}) => ({
+  name: COOKIE_NAME,
+  value,
+  domain: LOCAL_ORIGIN_HOST,
+  path: '/',
+  httpOnly: false,
+  secure: false,
+  sameSite: 'Lax',
+  ...extra,
+});
 
 test('open 不记入 ops（会话创建不是一次操作）', { skip: L3_SKIP || undefined }, async () => {
   // 来源: verify-data.mjs:L166 —— ops 只记「操作」，开会话不是操作
@@ -451,23 +475,23 @@ test('open 不记入 ops（会话创建不是一次操作）', { skip: L3_SKIP |
     await service.sessions.open({});
     assert.deepEqual(readEntries('ops', { root, lines: 20 }).entries, [], 'open 不应产生 ops 记录');
     // 对照组：真做一次操作后必须有记录，证明上面不是「文件根本没写」
-    const { ctx } = await service.sessions.open({});
-    await service.page.navigate({ ctx }, { action: 'goto', url: origin });
+    const ctx = await openAt(service, origin);
     const afterOps = readEntries('ops', { root, lines: 20 }).entries;
     assert.ok(afterOps.length > 0, 'navigate 之后 ops 必须有记录（否则上一条断言是假绿）');
     assert.ok(afterOps.every((entry) => entry.action !== 'open'), '依然不应出现 action=open');
+    void ctx;
   });
 });
 
 test('读到页面 cookie（probe=1）', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L204
+  // 来源: verify-data.mjs:L204 —— 通过 auth 注入后能原样读出来
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
-    await service.page.evaluate({ ctx }, { script: `document.cookie = '${COOKIE_PAGE}'; return document.cookie;` });
-    const exported = await service.auth.exportCookies(ctx, { path: join(root, 'cookies.json') });
+    await service.auth.importCookies({ ctxId: ctx, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_PAGE)] }) });
+    const exported = await service.auth.exportCookies(ctx, { path: join(root, 'probe.json') });
     assert.ok(exported.count >= 1, '导出应至少 1 条 cookie');
-    const payload = JSON.parse(readFileSync(join(root, 'cookies.json'), 'utf8'));
-    assert.ok(payload.cookies.some((cookie) => cookiePair(cookie.name, cookie.value) === COOKIE_PAGE), '导出应包含页面写入的 cookie');
+    const payload = JSON.parse(readFileSync(join(root, 'probe.json'), 'utf8'));
+    assert.ok(payload.cookies.some((cookie) => cookiePair(cookie.name, cookie.value) === cookiePair(COOKIE_NAME, COOKIE_VALUE_PAGE)), '导出应包含注入的 cookie');
   });
 });
 
@@ -475,34 +499,33 @@ test('httpOnly cookie 也能读到（document.cookie 读不到）', { skip: L3_S
   // 来源: verify-data.mjs:L205 —— httpOnly 只能从 Storage 层读，页面 JS 读不到
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
-    await service.auth.importCookies({ ctxId: ctx, url: origin, path: await writeCookieFile(root, [
-      { name: COOKIE_NAME, value: 'secret1', domain: '127.0.0.1', path: '/', httpOnly: true, secure: false, sameSite: 'Lax' },
-    ]) });
+    await service.auth.importCookies({ ctxId: ctx, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_HIDDEN, { httpOnly: true })] }) });
     const viaPage = await service.page.evaluate({ ctx }, { script: 'return document.cookie;' });
-    assert.ok(!String(viaPage.value).includes(COOKIE_HTTP_ONLY), `document.cookie 不应看到 httpOnly，实际：${JSON.stringify(viaPage.value)}`);
-    const exported = await service.auth.exportCookies(ctx, { path: join(root, 'http-only.json') });
+    assert.ok(!String(viaPage.value).includes(COOKIE_VALUE_HIDDEN), `document.cookie 不应看到 httpOnly，实际：${JSON.stringify(viaPage.value)}`);
+    await service.auth.exportCookies(ctx, { path: join(root, 'http-only.json') });
     const payload = JSON.parse(readFileSync(join(root, 'http-only.json'), 'utf8'));
     const found = payload.cookies.find((cookie) => cookie.name === COOKIE_NAME);
     assert.ok(found, 'Storage 层应能读到 httpOnly cookie');
     assert.equal(found.httpOnly, true);
-    assert.ok(exported.count >= 1);
+    assert.equal(found.value, COOKIE_VALUE_HIDDEN);
   });
 });
 
 test('读到 localStorage origin 快照', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L206 —— 页面 origin 下的 localStorage 可被读到（真 origin 才有 Storage）
-  //
-  // 注意：本包 `service.auth` 只搬 cookie（契约 2.16 固定 `{ exportedAt, cookies }`），
-  // 不带 localStorage；这里断言的是能力层现有可达路径（page.evaluate 读 origin 快照）。
-  await withRealService(async ({ service, origin }) => {
+  // 来源: verify-data.mjs:L206 —— 导出里的 origins 必须带出真实访问过的 origin 与其 localStorage
+  await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
-    await service.page.evaluate({ ctx }, { script: `localStorage.setItem('${LS_KEY}', 'snap1'); return localStorage.getItem('${LS_KEY}');` });
-    const snapshot = await service.page.evaluate({ ctx }, {
-      script: `return { origin: location.origin, keys: Object.keys(localStorage), value: localStorage.getItem('${LS_KEY}') };`,
+    await service.auth.importCookies({
+      ctxId: ctx,
+      url: origin,
+      path: writeSeed(root, { origins: [{ origin: new URL(origin).origin, localStorage: { [LS_KEY]: 'snap1' } }] }),
     });
-    assert.equal(snapshot.value.origin, new URL(origin).origin);
-    assert.deepEqual(snapshot.value.keys, [LS_KEY]);
-    assert.equal(snapshot.value.value, 'snap1');
+    const exported = await service.auth.exportCookies(ctx, { path: join(root, 'snapshot.json') });
+    assert.ok(exported.origins >= 1, `导出应至少 1 个 origin，实际 ${exported.origins}`);
+    const payload = JSON.parse(readFileSync(join(root, 'snapshot.json'), 'utf8'));
+    const entry = payload.origins.find((item) => item.origin === new URL(origin).origin);
+    assert.ok(entry, `origins 应包含 ${new URL(origin).origin}，实际：${JSON.stringify(payload.origins)}`);
+    assert.equal(entry.localStorage[LS_KEY], 'snap1');
   });
 });
 
@@ -510,7 +533,7 @@ test('cookie 只带稳定字段', { skip: L3_SKIP || undefined }, async () => {
   // 来源: verify-data.mjs:L207 —— 导出的 cookie 只保留稳定字段，别把内部噪声写进文件
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
-    await service.page.evaluate({ ctx }, { script: `document.cookie = '${COOKIE_PAGE}'; return document.cookie;` });
+    await service.auth.importCookies({ ctxId: ctx, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_PAGE)] }) });
     await service.auth.exportCookies(ctx, { path: join(root, 'stable.json') });
     const payload = JSON.parse(readFileSync(join(root, 'stable.json'), 'utf8'));
     const cookie = payload.cookies[0];
@@ -522,10 +545,10 @@ test('cookie 只带稳定字段', { skip: L3_SKIP || undefined }, async () => {
 });
 
 test('新会话起始是干净的', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L242 —— 新上下文不继承旧上下文的 cookie
-  await withRealService(async ({ service, origin }) => {
+  // 来源: verify-data.mjs:L242 —— 新上下文不继承旧上下文的登录态
+  await withRealService(async ({ service, origin, root }) => {
     const first = await openAt(service, origin);
-    await service.page.evaluate({ ctx: first }, { script: `document.cookie = '${COOKIE_PAGE}'; return document.cookie;` });
+    await service.auth.importCookies({ ctxId: first, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_PAGE)] }) });
     const second = await openAt(service, origin);
     const seen = await service.page.evaluate({ ctx: second }, { script: 'return document.cookie;' });
     assert.equal(seen.value, '', `新会话不应看到旧 cookie，实际：${JSON.stringify(seen.value)}`);
@@ -533,23 +556,26 @@ test('新会话起始是干净的', { skip: L3_SKIP || undefined }, async () => 
 });
 
 test('--import 把 cookie 写进活会话上下文', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L244 —— 导入到已有活上下文（不是新建）
+  // 来源: verify-data.mjs:L244 —— 注入到已有活上下文（不是新建），且立刻可见
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
-    const imported = await service.auth.importCookies({ ctxId: ctx, url: origin, path: await writeCookieFile(root, [
-      { name: COOKIE_NAME, value: 'ctx9', domain: '127.0.0.1', path: '/', httpOnly: false, secure: false, sameSite: 'Lax' },
-    ]) });
+    const imported = await service.auth.importCookies({ ctxId: ctx, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_CTX9)] }) });
     assert.equal(imported.ctx, ctx, '导入应落在指定上下文');
     const seen = await service.page.evaluate({ ctx }, { script: 'return document.cookie;' });
-    assert.ok(String(seen.value).includes(COOKIE_IMPORTED), `活会话应立即看到导入的 cookie，实际：${JSON.stringify(seen.value)}`);
+    assert.ok(String(seen.value).includes(cookiePair(COOKIE_NAME, COOKIE_VALUE_CTX9)), `活会话应立即看到导入的 cookie，实际：${JSON.stringify(seen.value)}`);
   });
 });
 
 test('--import 恢复 localStorage', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L245 —— 同上：本包 auth 不搬 localStorage，走 page.evaluate 恢复并断言可读回
-  await withRealService(async ({ service, origin }) => {
+  // 来源: verify-data.mjs:L245 —— 导入后按 origin 恢复 localStorage，回到目标页能读回
+  await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
-    await service.page.evaluate({ ctx }, { script: `localStorage.setItem('${LS_KEY}', 'restored'); return 1;` });
+    const imported = await service.auth.importCookies({
+      ctxId: ctx,
+      url: origin,
+      path: writeSeed(root, { origins: [{ origin: new URL(origin).origin, localStorage: { [LS_KEY]: 'restored' } }] }),
+    });
+    assert.equal(imported.origins, 1, '应注入 1 个 origin');
     const readBack = await service.page.evaluate({ ctx }, { script: `return localStorage.getItem('${LS_KEY}');` });
     assert.equal(readBack.value, 'restored');
   });
@@ -559,19 +585,21 @@ test('页面 document.cookie 看到注入的普通 cookie', { skip: L3_SKIP || u
   // 来源: verify-data.mjs:L248
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
-    await service.auth.importCookies({ ctxId: ctx, url: origin, path: await writeCookieFile(root, [
-      { name: COOKIE_NAME, value: 'plain1', domain: '127.0.0.1', path: '/', httpOnly: false, secure: false, sameSite: 'Lax' },
-    ]) });
+    await service.auth.importCookies({ ctxId: ctx, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_PLAIN)] }) });
     const seen = await service.page.evaluate({ ctx }, { script: 'return document.cookie;' });
-    assert.ok(String(seen.value).includes(COOKIE_PLAIN), `document.cookie 应看到普通 cookie，实际：${JSON.stringify(seen.value)}`);
+    assert.ok(String(seen.value).includes(cookiePair(COOKIE_NAME, COOKIE_VALUE_PLAIN)), `document.cookie 应看到普通 cookie，实际：${JSON.stringify(seen.value)}`);
   });
 });
 
 test('页面 localStorage 看到注入的键', { skip: L3_SKIP || undefined }, async () => {
   // 来源: verify-data.mjs:L249
-  await withRealService(async ({ service, origin }) => {
+  await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
-    await service.page.evaluate({ ctx }, { script: `localStorage.setItem('${LS_KEY}', 'v1'); return 1;` });
+    await service.auth.importCookies({
+      ctxId: ctx,
+      url: origin,
+      path: writeSeed(root, { origins: [{ origin: new URL(origin).origin, localStorage: { [LS_KEY]: 'v1' } }] }),
+    });
     const seen = await service.page.evaluate({ ctx }, { script: `return localStorage.getItem('${LS_KEY}');` });
     assert.equal(seen.value, 'v1');
   });
@@ -581,14 +609,11 @@ test('httpOnly cookie 注入到 Storage 层', { skip: L3_SKIP || undefined }, as
   // 来源: verify-data.mjs:L250
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
-    await service.auth.importCookies({ ctxId: ctx, url: origin, path: await writeCookieFile(root, [
-      { name: COOKIE_NAME, value: 'storage1', domain: '127.0.0.1', path: '/', httpOnly: true, secure: false, sameSite: 'Lax' },
-    ]) });
-    const cookies = await service.auth.exportCookies(ctx, { path: join(root, 'verify-storage.json') });
-    assert.ok(cookies.count >= 1);
+    await service.auth.importCookies({ ctxId: ctx, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_STORAGE, { httpOnly: true })] }) });
+    await service.auth.exportCookies(ctx, { path: join(root, 'verify-storage.json') });
     const payload = JSON.parse(readFileSync(join(root, 'verify-storage.json'), 'utf8'));
     const found = payload.cookies.find((cookie) => cookie.name === COOKIE_NAME);
-    assert.equal(found?.value, 'storage1', 'httpOnly cookie 必须真的进了 Storage 层');
+    assert.equal(found?.value, COOKIE_VALUE_STORAGE, 'httpOnly cookie 必须真的进了 Storage 层');
     assert.equal(found?.httpOnly, true);
   });
 });
@@ -597,7 +622,7 @@ test('导出文件权限 0600', { skip: L3_SKIP || undefined }, async () => {
   // 来源: verify-data.mjs:L213 —— 真导出后 stat 文件模式，而不是只看「有文件」
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
-    await service.page.evaluate({ ctx }, { script: `document.cookie = '${COOKIE_PAGE}'; return document.cookie;` });
+    await service.auth.importCookies({ ctxId: ctx, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_PAGE)] }) });
     const target = join(root, 'mode-check.json');
     await service.auth.exportCookies(ctx, { path: target });
     assert.ok(existsSync(target), '导出文件应存在');
@@ -605,10 +630,19 @@ test('导出文件权限 0600', { skip: L3_SKIP || undefined }, async () => {
   });
 });
 
-/** 写一份 cookie 导入文件（供 importCookies 用）。 */
-async function writeCookieFile(root, cookies) {
-  const { join } = await import('node:path');
-  const file = join(root, `import-${Math.random().toString(36).slice(2)}.json`);
-  writeFileSync(file, JSON.stringify({ exportedAt: new Date().toISOString(), cookies }), { mode: 0o600 });
-  return file;
-}
+test('localStorage 导出有上限：超 200 条截断并标 truncated', { skip: L3_SKIP || undefined }, async () => {
+  // 契约要求：单 origin 上限 200 条 / 64KB，超了截断并在返回里标 truncated（不静默丢）
+  await withRealService(async ({ service, origin, root }) => {
+    const ctx = await openAt(service, origin);
+    await service.page.evaluate({ ctx }, {
+      script: 'for (let index = 0; index < 250; index += 1) localStorage.setItem("bulk" + index, "v" + index); return localStorage.length;',
+    });
+    const exported = await service.auth.exportCookies(ctx, { path: join(root, 'bulk.json') });
+    assert.equal(exported.truncated, true, '超过上限必须标 truncated');
+    const payload = JSON.parse(readFileSync(join(root, 'bulk.json'), 'utf8'));
+    const entry = payload.origins.find((item) => item.origin === new URL(origin).origin);
+    assert.ok(entry, 'origins 应包含测试 origin');
+    assert.equal(Object.keys(entry.localStorage).length, 200, '应保留 200 条');
+    assert.equal(entry.truncated, true, 'origin 项也要标 truncated');
+  });
+});

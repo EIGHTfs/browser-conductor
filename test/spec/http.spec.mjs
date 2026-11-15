@@ -9,14 +9,15 @@
  */
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { buildToolTable } from '../../lib/index.js';
-import { isLoopbackAddress, startHttpServer } from '../../lib/http/server.mjs';
+import { isLoopbackAddress, resolveToken, startHttpServer } from '../../lib/http/server.mjs';
 
 const TOKEN = 'spec-token';
 const AUTH = { authorization: `Bearer ${TOKEN}` };
@@ -119,6 +120,105 @@ const lanAddresses = Object.values(os.networkInterfaces())
   .flat()
   .filter((item) => item && item.family === 'IPv4' && !item.internal)
   .map((item) => item.address);
+
+// ── L3（真浏览器）用的小工具：只有 cookie 隔离那条需要 ──
+
+/** 本机有没有可用内核：没有就直接 skip，不必等守护的 25s 启动超时。 */
+async function detectKernelOrSkip(t) {
+  const { detectKernels } = await import('../../lib/shared/detect-browser-kernel.mjs');
+  const found = detectKernels(process.env, (candidate) => existsSync(candidate));
+  if (!Array.isArray(found) || found.length === 0) {
+    t.skip('本机未探测到浏览器内核——按 L3 配方设置 MCP_BROWSER_CHROME / LD_LIBRARY_PATH / FONTCONFIG_FILE 后重跑');
+    return false;
+  }
+  return true;
+}
+
+/** 本地 http 源：cookie 需要一个真实 origin（opaque origin 写不进 document.cookie）。 */
+async function startLocalOrigin() {
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><meta charset="utf-8"><title>cookie-isolation</title><p>ok</p>');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  return { url: `http://127.0.0.1:${port}/`, close: () => new Promise((resolve) => server.close(() => resolve())) };
+}
+
+/** POST JSON（这几条断言里请求体都很小，直接一次写完）。 */
+async function postJson(url, auth, payload = {}) {
+  const response = await fetch(url, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+  return response.json();
+}
+
+/** 经 HTTP 面的 MCP 端点调一个工具（与真客户端走同一条路），失败帧整理成统一形状。 */
+async function mcpTool(base, auth, name, args = {}) {
+  const response = await fetch(`${base}/api/v1/mcp`, {
+    method: 'POST',
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+  });
+  const frame = await response.json();
+  if (frame.error) throw new Error(`协议错误：${JSON.stringify(frame.error)}`);
+  const text = frame.result.content[0].text;
+  if (frame.result.isError) return { ok: false, error: JSON.parse(text) };
+  return JSON.parse(text);
+}
+
+/**
+ * 起「真 core + 真守护 + 真 HTTP 面」。
+ * 环境变量在这里临时改写：root 用临时目录（不碰本机真实运行目录）、port=0（避开 9333 冲突）、
+ * idleMs 调小（测试结束守护自己回收，不留 chrome 进程）。收尾一律还原并删临时目录。
+ */
+async function startL3Harness(t) {
+  const root = mkdtempSync(join(tmpdir(), 'mcpb-http-l3-'));
+  const savedEnv = {
+    MCP_BROWSER_ROOT: process.env.MCP_BROWSER_ROOT,
+    MCP_BROWSER_PORT: process.env.MCP_BROWSER_PORT,
+    MCP_BROWSER_IDLE_MS: process.env.MCP_BROWSER_IDLE_MS,
+  };
+  const restoreEnv = () => {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+
+  process.env.MCP_BROWSER_ROOT = root;
+  process.env.MCP_BROWSER_PORT = '0';
+  // idleMs 不能设太小：守护启动后、客户端连上之前也算「无连接」，阈值太短会在启动过程中自我回收
+  // （实测 2s 会撞出 ECONNREFUSED 的假失败）。8s 足够跨过启动窗口，测试结束后也能较快自清理。
+  process.env.MCP_BROWSER_IDLE_MS = '8000';
+
+  const { createService } = await import('../../lib/core/index.js');
+  const service = await createService({ log: () => {} });
+
+  try {
+    await service.daemon.ensure();
+  } catch (error) {
+    await service.close().catch(() => {});
+    restoreEnv();
+    rmSync(root, { recursive: true, force: true });
+    t.skip(`守护进程起不来（${error?.message ?? error}）`);
+    return null;
+  }
+
+  const token = await resolveToken(service);
+  const tools = await buildToolTable(service);
+  const http = await startHttpServer({ service, token, log: () => {}, mcp: { tools, serverInfo: SERVER_INFO } });
+
+  return {
+    base: `http://127.0.0.1:${http.port}`,
+    auth: { authorization: `Bearer ${token}` },
+    close: async () => {
+      await http.close().catch(() => {});
+      await service.daemon.stop().catch(() => {});
+      await service.close().catch(() => {});
+      restoreEnv();
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
 
 // ── 认证与来源闸 ──
 
@@ -223,7 +323,44 @@ test('POST /api/v1/contexts 返回新 ctx id，且 state 里能查到它', async
   });
 });
 
-test.todo('DELETE /api/v1/contexts/{ctx} 关闭上下文后，该 ctx 的 cookie 不再可见（新上下文隔离）');
+test('DELETE /api/v1/contexts/{ctx} 关闭上下文后，该 ctx 的 cookie 不再可见（新上下文隔离）', async (t) => {
+  if (!(await detectKernelOrSkip(t))) return;
+  const harness = await startL3Harness(t);
+  if (!harness) return;
+  const origin = await startLocalOrigin();
+
+  try {
+    const { base, auth } = harness;
+
+    // A：开上下文 → 导到真实 origin（cookie 必须挂在 http(s) origin 上；about:blank 是 opaque origin，写不进去）
+    const ctxA = await postJson(`${base}/api/v1/contexts`, auth, {});
+    assert.equal(ctxA.ok, true, `POST /contexts 失败：${JSON.stringify(ctxA)}`);
+    const navA = await mcpTool(base, auth, 'browser_navigate', { ctx: ctxA.ctx, url: origin.url });
+    assert.equal(navA.ok, true, `A 导航失败：${JSON.stringify(navA)}`);
+
+    const written = await mcpTool(base, auth, 'browser_eval', { ctx: ctxA.ctx, script: "document.cookie = 'sid=secret-a; path=/'" });
+    assert.equal(written.ok, true, `写 cookie 失败：${JSON.stringify(written)}`);
+    const readA = await mcpTool(base, auth, 'browser_eval', { ctx: ctxA.ctx, script: 'document.cookie' });
+    assert.match(String(readA.value ?? ''), /sid=secret-a/, `A 里写入没生效，后续断言就没有意义：${JSON.stringify(readA.value)}`);
+
+    // 关掉 A：cookie 随上下文一起丢（契约 §2.12 reset_context / §2.16）
+    const deleted = await fetch(`${base}/api/v1/contexts/${ctxA.ctx}`, { method: 'DELETE', headers: auth });
+    assert.equal(deleted.status, 200, `DELETE /contexts/${ctxA.ctx} 应 200，实际 ${deleted.status}`);
+
+    // B：新上下文里读 document.cookie 必须为空
+    const ctxB = await postJson(`${base}/api/v1/contexts`, auth, {});
+    assert.equal(ctxB.ok, true, `第二次 POST /contexts 失败：${JSON.stringify(ctxB)}`);
+    assert.notEqual(ctxB.ctx, ctxA.ctx, '删掉 A 之后应拿到新的 ctx id，而不是复用');
+    const navB = await mcpTool(base, auth, 'browser_navigate', { ctx: ctxB.ctx, url: origin.url });
+    assert.equal(navB.ok, true, `B 导航失败：${JSON.stringify(navB)}`);
+
+    const readB = await mcpTool(base, auth, 'browser_eval', { ctx: ctxB.ctx, script: 'document.cookie' });
+    assert.equal(String(readB.value ?? ''), '', `新上下文不该看到 A 的 cookie，实际读到：${JSON.stringify(readB.value)}`);
+  } finally {
+    await origin.close();
+    await harness.close();
+  }
+});
 
 test('不存在的 ctx id 返回 404（不是 500）', async () => {
   await withServer(async ({ base }) => {

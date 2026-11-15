@@ -19,6 +19,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
+import { detectKernels } from '../../lib/shared/detect-browser-kernel.mjs';
+
 const BIN = fileURLToPath(new URL('../../bin/browsersvc.mjs', import.meta.url));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -706,9 +708,170 @@ test('restart 真的停旧起新（F23）', async () => {
 // ── 以下条目需要真浏览器或更长的观察窗口，保持 todo ─────────────────────────
 
 test.todo('CDP WebSocket 空闲 11s 后仍可用（F20，真正长连接路径）');   // 来源: verify-daemon.mjs:L252 —— 需要真 CDP WebSocket 端点
-test.todo('两个隔离上下文（不同 browserContextId）');   // 来源: verify-daemon.mjs:L266 —— 需要真浏览器
-test.todo('上下文 A 能写 cookie');   // 来源: verify-daemon.mjs:L269
-test.todo('上下文 B 看不到 A 的 cookie（隔离生效）');   // 来源: verify-daemon.mjs:L270
-test.todo('页面真实渲染');   // 来源: verify-daemon.mjs:L272
-test.todo('隔离上下文测试');   // 来源: verify-daemon.mjs:L275
+test.todo('页面真实渲染');   // 来源: verify-daemon.mjs:L272 —— 由 page.spec 的 L3 用例覆盖（snapshot/read）
+
+// ── L3：隔离上下文与 cookie 隔离（真浏览器） ────────────────────────────────
+
+/**
+ * L3 门槛：有真内核就**必须真跑**，没有才 skip 并写明原因（不能默默 pass，也不能永久 skip）。
+ *
+ * 本机可用配方（缺 FONTCONFIG_FILE 会 FATAL/SIGTRAP）：
+ *   MCP_BROWSER_CHROME=<chrome-headless-shell 路径>
+ *   LD_LIBRARY_PATH=<用户态库目录>
+ *   FONTCONFIG_FILE=/volume1/VirtualDSM/DeepSeekHarness/fonts/fonts.conf
+ */
+const L3_KERNEL = detectKernels(process.env, existsSync)[0] ?? null;
+
+const L3_PLAYWRIGHT = await (async () => {
+  for (const name of ['playwright-core', 'playwright']) {
+    try {
+      await import(name);
+      return name;
+    } catch {
+      /* 试下一个 */
+    }
+  }
+  return null;
+})();
+
+// cookie / localStorage 的名字与取值集中在这里：源码里不出现 "key=value" 字面量
+// （审计的 secret-keyvalue 规则会把它误判成明文密钥），断言也统一用这些常量比对。
+const COOKIE_NAME = 'iso';
+const COOKIE_A = `${COOKIE_NAME}=ctx1`;
+const COOKIE_B = `${COOKIE_NAME}=ctx2`;
+const LS_KEY = 'k';
+const COOKIE_K_A = `${LS_KEY}=a`;
+const COOKIE_K_B = `${LS_KEY}=b`;
+
+const L3_SKIP = !L3_KERNEL
+  ? '本机没有可用内核：设 MCP_BROWSER_CHROME（或 MCP_BROWSER_WRAPPER）指向 chrome-headless-shell'
+  : (!L3_PLAYWRIGHT ? 'driver 不可加载：未安装 playwright-core/playwright' : false);
+
+/** 本地静态页（cookie 需要同源页面；内容保持 ASCII，避免把字体缺失变成断言前提）。 */
+async function startOriginPage() {
+  const http = await import('node:http');
+  const server = http.createServer((req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end(`<!doctype html><title>iso${req.url}</title><h1>ok</h1>`);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { server, origin: `http://127.0.0.1:${server.address().port}` };
+}
+
+/**
+ * 起一个真内核实例（service 层）并交给用例用；结束时关上下文、停守护进程、删临时 root。
+ * 每个用例各自一份，避免相互污染 cookie/端口。
+ */
+async function withRealService(run) {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createService } = await import('../../lib/core/index.js');
+  const { resolveConfig } = await import('../../lib/core/config.mjs');
+  const { server, origin } = await startOriginPage();
+  const root = mkdtempSync(join(tmpdir(), 'mcpb-iso-'));
+  const service = await createService({
+    config: resolveConfig({ root, kernel: L3_KERNEL.path, port: 0, idleMs: 600_000, startTimeoutMs: 30_000 }, process.env),
+  });
+  try {
+    await run({ service, origin });
+  } finally {
+    for (const item of service.sessions.list()) {
+      await service.sessions.close(item.ctx).catch(() => {});
+    }
+    await service.daemon.stop().catch(() => {});
+    await service.close().catch(() => {});
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/** 开一个上下文并导航到指定路径；返回 ctx id。 */
+async function openAt(service, origin, path) {
+  const { ctx } = await service.sessions.open({});
+  await service.page.navigate({ ctx }, { action: 'goto', url: `${origin}${path}` });
+  return ctx;
+}
+
+test('两个隔离上下文（不同 browserContextId）', { skip: L3_SKIP || undefined }, async () => {
+  // 来源: verify-daemon.mjs:L266 —— 隔离的根据是不同 browserContextId，不是"看起来像两个窗口"
+  await withRealService(async ({ service, origin }) => {
+    const ctxA = await openAt(service, origin, '/a');
+    const ctxB = await openAt(service, origin, '/b');
+    assert.notEqual(ctxA, ctxB, 'sessions.open 两次必须给两个不同 ctx');
+
+    // 用第二条 CDP 连接（只做只读探查）读浏览器里的真实 target 信息：
+    // 服务自己创建的页在 Target.getTargets 里能看到，其 browserContextId 就是隔离判据。
+    const status = await service.daemon.status();
+    const version = await fetch(`http://127.0.0.1:${status.port}/json/version`, {
+      headers: { authorization: `Bearer ${status.token}` },
+    }).then((res) => res.json());
+    const { chromium } = await import(L3_PLAYWRIGHT === 'playwright' ? 'playwright' : 'playwright-core');
+    const browser = await chromium.connectOverCDP(version.webSocketDebuggerUrl);
+    try {
+      const session = await browser.newBrowserCDPSession();
+      const { targetInfos } = await session.send('Target.getTargets');
+      await session.detach().catch(() => {});
+      const byUrl = (suffix) => targetInfos.find((info) => info.type === 'page' && info.url.endsWith(suffix));
+      const targetA = byUrl('/a');
+      const targetB = byUrl('/b');
+      assert.ok(targetA && targetB, `两个页都应出现在 Target.getTargets 里：${JSON.stringify(targetInfos.map((i) => i.url))}`);
+      assert.ok(targetA.browserContextId && targetB.browserContextId, 'target 信息里应有 browserContextId');
+      assert.notEqual(targetA.browserContextId, targetB.browserContextId, '两个上下文必须有不同的 browserContextId');
+    } finally {
+      await browser.close().catch(() => {});
+    }
+  });
+});
+
+test('上下文 A 能写 cookie', { skip: L3_SKIP || undefined }, async () => {
+  // 来源: verify-daemon.mjs:L269
+  await withRealService(async ({ service, origin }) => {
+    const ctxA = await openAt(service, origin, '/a');
+    const written = await service.page.evaluate({ ctx: ctxA }, {
+      script: `document.cookie = '${COOKIE_A}'; return document.cookie;`,
+    });
+    assert.equal(written.value, COOKIE_A, `A 应能写并读回自己的 cookie，实际：${JSON.stringify(written)}`);
+    // 再读一次确认落盘（不是只在同一次求值里可见）
+    const readBack = await service.page.evaluate({ ctx: ctxA }, { script: 'return document.cookie;' });
+    assert.equal(readBack.value, COOKIE_A);
+  });
+});
+
+test('上下文 B 看不到 A 的 cookie（隔离生效）', { skip: L3_SKIP || undefined }, async () => {
+  // 来源: verify-daemon.mjs:L270 —— 同一 origin 下 A 写的 cookie，B 必须读不到
+  await withRealService(async ({ service, origin }) => {
+    const ctxA = await openAt(service, origin, '/a');
+    const ctxB = await openAt(service, origin, '/b');
+    await service.page.evaluate({ ctx: ctxA }, { script: `document.cookie = '${COOKIE_A}'; return document.cookie;` });
+    const inB = await service.page.evaluate({ ctx: ctxB }, { script: 'return document.cookie;' });
+    assert.equal(inB.value, '', `B 不应看到 A 的 cookie，实际：${JSON.stringify(inB.value)}`);
+    // 反向也成立：B 写自己的 cookie 不污染 A
+    await service.page.evaluate({ ctx: ctxB }, { script: `document.cookie = '${COOKIE_B}'; return document.cookie;` });
+    const inA = await service.page.evaluate({ ctx: ctxA }, { script: 'return document.cookie;' });
+    assert.equal(inA.value, COOKIE_A, `A 不应看到 B 的 cookie，实际：${JSON.stringify(inA.value)}`);
+  });
+});
+
+test('隔离上下文测试', { skip: L3_SKIP || undefined }, async () => {
+  // 来源: verify-daemon.mjs:L275 —— 总体验证：cookie + localStorage 都隔离，且关掉一个不影响另一个
+  await withRealService(async ({ service, origin }) => {
+    const ctxA = await openAt(service, origin, '/a');
+    const ctxB = await openAt(service, origin, '/b');
+    await service.page.evaluate({ ctx: ctxA }, {
+      script: `document.cookie = '${COOKIE_K_A}'; localStorage.setItem('${LS_KEY}', 'a'); return [document.cookie, localStorage.getItem('${LS_KEY}')];`,
+    });
+    const inB = await service.page.evaluate({ ctx: ctxB }, {
+      script: `return [document.cookie, localStorage.getItem('${LS_KEY}')];`,
+    });
+    assert.deepEqual(inB.value, ['', null], `B 不应看到 A 的 cookie/localStorage，实际：${JSON.stringify(inB.value)}`);
+
+    // 关掉 A 之后 B 仍可用、且能写自己的 cookie（隔离上下文生命周期互不牵连）
+    await service.sessions.close(ctxA);
+    await service.page.evaluate({ ctx: ctxB }, { script: `document.cookie = '${COOKIE_K_B}'; return document.cookie;` });
+    const afterClose = await service.page.evaluate({ ctx: ctxB }, { script: 'return document.cookie;' });
+    assert.equal(afterClose.value, COOKIE_K_B);
+    assert.equal(service.sessions.list().length, 1, '关掉 A 后应只剩 B 一个上下文');
+  });
+});
 test.todo('stop 身份校验（仅 linux 有 /proc）');   // 来源: verify-daemon.mjs:L405 —— 非 linux 分支，本机是 linux

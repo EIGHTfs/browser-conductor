@@ -10,7 +10,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -21,6 +21,7 @@ import { createDispatcher, encodeFrame, serveStdio } from '../../lib/mcp/server.
 
 const SERVER_INFO = { name: 'mcp-browser', version: '0.0.1' };
 const BIN = fileURLToPath(new URL('../../bin/mcp-browser.mjs', import.meta.url));
+const BROWSERSVC = fileURLToPath(new URL('../../bin/browsersvc.mjs', import.meta.url));
 
 /**
  * 真实临时目录充当 fixture 里的「本机路径」。
@@ -29,6 +30,21 @@ const BIN = fileURLToPath(new URL('../../bin/mcp-browser.mjs', import.meta.url))
  */
 const sandboxRoot = mkdtempSync(join(tmpdir(), 'mcpb-mcp-spec-'));
 after(() => rmSync(sandboxRoot, { recursive: true, force: true }));
+
+/**
+ * 测试期间创建的所有运行 root（每个壳一个 / 共享给多壳一个），跑完统一删。
+ * 为什么不一建一删：壳是子进程，root 里的 profile 目录在它退出前不能动；统一在 after 里收最省事，
+ * 也避免「跑十次留下十个 root」这种静默堆积（本机 /var/packages/.../tmp 上实测会堆）。
+ */
+const createdRoots = [];
+function makeRoot(prefix) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  createdRoots.push(root);
+  return root;
+}
+after(() => {
+  for (const root of createdRoots) rmSync(root, { recursive: true, force: true });
+});
 
 /** 假能力层：只实现协议面用得到的方法，返回形状照 internal-api §2.3。 */
 function fakeService() {
@@ -178,7 +194,52 @@ test('browser_screenshot 未给 savePath 时返回 image content（data + mimeTy
   assert.equal(response.result.isError, undefined, '成功不应带 isError');
 });
 
-test.todo('耗时工具（browser_wait）在支持 progress 的客户端上推送通知，不支持时静默降级');
+test('耗时工具（browser_wait）在支持 progress 的客户端上推送通知，不支持时静默降级', async () => {
+  /** 跑一次 stdio 会话，收集所有帧（响应帧 + 通知帧）。 */
+  const runSession = async (messages) => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const frames = [];
+    let buffer = '';
+    output.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      let index = buffer.indexOf('\n');
+      while (index !== -1) {
+        const line = buffer.slice(0, index).trim();
+        buffer = buffer.slice(index + 1);
+        index = buffer.indexOf('\n');
+        if (line) frames.push(JSON.parse(line));
+      }
+    });
+    const done = serveStdio({ tools, serverInfo: SERVER_INFO, input, output, log: () => {} });
+    for (const message of messages) input.write(encodeFrame(message));
+    input.end();
+    await done;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return frames;
+  };
+
+  // 半 1：客户端声明支持（带 _meta.progressToken）→ 必须收到 notifications/progress
+  const supported = await runSession([
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'browser_wait', arguments: { loaded: true }, _meta: { progressToken: 'spec-progress-1' } } },
+  ]);
+  const progressFrames = supported.filter((frame) => frame.method === 'notifications/progress');
+  assert.ok(progressFrames.length >= 1, `声明支持却没收到 progress：${JSON.stringify(supported)}`);
+  assert.ok(progressFrames.every((frame) => frame.params.progressToken === 'spec-progress-1'), 'progressToken 必须原样回给客户端');
+  // 当前实现只报两个里程碑（0=开始 / 1=完成）；细粒度百分比要动契约 §1.1 的工具签名，本阶段不做。
+  assert.deepEqual(progressFrames.map((frame) => frame.params.progress), [0, 1], 'progress 应报开始与完成两个里程碑');
+  const supportedResult = supported.find((frame) => frame.id === 1);
+  assert.equal(JSON.parse(supportedResult.result.content[0].text).ok, true, '发过通知后结果必须照常返回');
+
+  // 半 2：客户端不声明 → 一条通知都不许有（静默降级），结果照常
+  const silent = await runSession([{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'browser_wait', arguments: { loaded: true } } }]);
+  assert.equal(silent.filter((frame) => frame.method === 'notifications/progress').length, 0, '不支持进度的客户端不该收到通知');
+  assert.equal(JSON.parse(silent.find((frame) => frame.id === 1).result.content[0].text).ok, true, '降级时结果必须正常');
+
+  // 半 3：快工具即使带 token 也不发（白名单只含 browser_wait / browser_download）
+  const fastTool = await runSession([{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'browser_status', arguments: {}, _meta: { progressToken: 'spec-progress-2' } } }]);
+  assert.equal(fastTool.filter((frame) => frame.method === 'notifications/progress').length, 0, '快工具不该发进度通知');
+});
 
 test('browser_status 不泄漏本机路径（下载目录只回名字）', async () => {
   const response = await callTool('browser_status');
@@ -191,33 +252,144 @@ test('browser_status 不泄漏本机路径（下载目录只回名字）', async
 // ── 传输 ──
 
 /**
- * 起一个真子进程并收集协议帧。
+ * 起一个真子进程（MCP stdio 壳）并建立 request/response 通道。
+ *
  * 为什么用真子进程：stdio 形态的坑（stdout 混日志、stdin 关了不退出、握手顺序）只有跨进程才暴露，
  * 进程内注入流测不出「bin 把日志打到 stdout」这类问题。
+ *
+ * root 可共享：**多个壳要连同一个守护进程时必须传同一个 root**（守护靠 root 下的状态文件被发现）。
+ * idleMs 调小是为了测试结束后守护自我回收，不留 chrome 进程。
  */
-function spawnBin() {
-  // 独立 root + port=0：默认配置会落到 9333 与共享状态目录，并行跑 spec 时
-  // 会和别的用例（或本机残留 daemon）抢同一个端口，表现为与实现无关的假失败
-  const root = mkdtempSync(join(tmpdir(), 'mcp-browser-mcp-'));
+function spawnShell({ root, tag = 'shell', port = '0', idleMs = '8000' } = {}) {
+  const shellRoot = root ?? makeRoot('mcp-browser-shell-');
   const child = spawn(process.execPath, [BIN], {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, MCP_BROWSER_ROOT: root, MCP_BROWSER_PORT: '0' },
+    // 独立 root + port=0：默认配置会落到 9333 与共享状态目录，并行跑 spec 时会跟别的用例（或本机残留 daemon）抢端口，
+    // 表现为与实现无关的假失败。
+    env: { ...process.env, MCP_BROWSER_ROOT: shellRoot, MCP_BROWSER_PORT: port, MCP_BROWSER_IDLE_MS: idleMs },
   });
-  const state = { frames: [], stderr: '' };
-  let buffer = '';
+  const state = { tag, root: shellRoot, frames: [], stderr: '', buffer: '', nextId: 1, waiters: new Map() };
+
   child.stdout.on('data', (chunk) => {
-    buffer += chunk.toString('utf8');
-    let index = buffer.indexOf('\n');
+    state.buffer += chunk.toString('utf8');
+    let index = state.buffer.indexOf('\n');
     while (index !== -1) {
-      const line = buffer.slice(0, index).trim();
-      buffer = buffer.slice(index + 1);
+      const line = state.buffer.slice(0, index).trim();
+      state.buffer = state.buffer.slice(index + 1);
+      index = state.buffer.indexOf('\n');
       // 非 JSON 行直接抛：这一条就是「stdout 混进日志」的判据。
-      if (line) state.frames.push(JSON.parse(line));
-      index = buffer.indexOf('\n');
+      if (!line) continue;
+      const frame = JSON.parse(line);
+      const waiter = frame.id === undefined ? undefined : state.waiters.get(frame.id);
+      if (waiter) {
+        state.waiters.delete(frame.id);
+        waiter(frame);
+      } else {
+        state.frames.push(frame);
+      }
     }
   });
   child.stderr.on('data', (chunk) => { state.stderr += chunk.toString('utf8'); });
-  return { child, state };
+  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+  return { child, state, exited };
+}
+
+/** 发一条 JSON-RPC 请求并按 id 等回应（超时抛错，避免测试静默挂死）。 */
+function request(shell, method, params = {}, timeoutMs = 90000) {
+  const id = shell.state.nextId;
+  shell.state.nextId += 1;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      shell.state.waiters.delete(id);
+      reject(new Error(`${shell.state.tag} 调用 ${method} 超时（${timeoutMs}ms）`));
+    }, timeoutMs);
+    shell.state.waiters.set(id, (frame) => {
+      clearTimeout(timer);
+      resolve(frame);
+    });
+    shell.child.stdin.write(encodeFrame({ jsonrpc: '2.0', id, method, params }));
+  });
+}
+
+/** 调工具并解开 text/JSON 包装；失败帧整理成与工具返回体一致的形状，测试里可统一断言。 */
+async function toolCall(shell, name, args = {}) {
+  const frame = await request(shell, 'tools/call', { name, arguments: args });
+  if (frame.error) throw new Error(`${shell.state.tag} 协议错误：${JSON.stringify(frame.error)}`);
+  const text = frame.result.content[0].text;
+  if (frame.result.isError) {
+    // MCP 失败帧的正文是 { code, message, hint }（契约 §4.2），不是 { ok:false, error }。
+    const failure = JSON.parse(text);
+    return { ok: false, error: { code: failure.code, message: failure.message, hint: failure.hint } };
+  }
+  return JSON.parse(text);
+}
+
+/** 关掉壳并等它真的退出（用退出事件而不是 sleep）。 */
+async function endShell(shell) {
+  shell.child.stdin.end();
+  return shell.exited;
+}
+
+/**
+ * 用项目自带的 `browsersvc stop` 停掉这个 root 的守护进程。
+ * 为什么不用 kill：stop 会走优雅关闭（写状态、收 chrome 子进程）；直接 kill 会留下 chrome 孤儿与脏状态文件。
+ * 为什么测试要主动停：守护按 idleMs（8s）自回收，测试不等它——否则每次跑测试都在机器上挂几秒 chrome。
+ */
+function stopDaemonFor(root) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [BROWSERSVC, 'stop', `--root=${root}`], { stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
+    let output = '';
+    child.stdout.on('data', (chunk) => { output += chunk.toString('utf8'); });
+    child.stderr.on('data', (chunk) => { output += chunk.toString('utf8'); });
+    child.once('exit', () => resolve(output));
+  });
+}
+
+/**
+ * 等 connections 收敛到期望值。
+ * 为什么必须轮询：连接数由守护进程的空闲定时器同步进状态文件（间隔约 0.5–1s），
+ * 刚操作完读到的往往是上一拍的值——固定 sleep 是撞运气，轮询到收敛才是稳定判据。
+ */
+async function waitForConnections(shell, expected, timeoutMs = 20000) {
+  const seen = [];
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const status = await toolCall(shell, 'browser_status', {});
+    const current = status?.daemon?.connections ?? null;
+    seen.push(current);
+    if (current === expected) return current;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error(`connections 未在 ${timeoutMs}ms 内收敛到 ${expected}，采样：${seen.join(',')}`);
+}
+
+/**
+ * 内核缺失 ⇒ 应 skip 并写明原因；**其它失败一律照抛**。
+ * 特别注意：`BROWSER_DAEMON_DOWN` 不算 skip 理由——守护起不来可能是真 bug（例如刚连上就被空闲自杀、
+ * 或 CDP 端点不可达），把它 skip 掉等于把真问题藏起来。只有「本机根本没有内核」才是环境问题。
+ */
+function kernelUnavailableReason(payload) {
+  if (!payload || payload.ok !== false) return null;
+  const code = payload.error?.code ?? '';
+  const message = payload.error?.message ?? '';
+  if (/KERNEL_MISSING|未找到浏览器内核/.test(`${code} ${message}`)) {
+    return `无可用浏览器内核（${message}）——按 L3 配方设置 MCP_BROWSER_CHROME / LD_LIBRARY_PATH / FONTCONFIG_FILE 后重跑`;
+  }
+  return null;
+}
+
+/**
+ * 先做一次廉价的内核探测：探测不到就直接 skip，不必等守护进程的 25s 启动超时。
+ * 探测到但起不来（例如缺系统库）走真正的失败路径——那是环境问题，不该被 skip 掩盖成"通过"。
+ */
+async function detectKernelOrSkip(t) {
+  const { detectKernels } = await import('../../lib/shared/detect-browser-kernel.mjs');
+  const found = detectKernels(process.env, (candidate) => existsSync(candidate));
+  if (!Array.isArray(found) || found.length === 0) {
+    t.skip('本机未探测到浏览器内核（设 MCP_BROWSER_CHROME 或按 L3 配方配置后重跑）');
+    return false;
+  }
+  return true;
 }
 
 /** 等到条件满足或超时（超时抛错，避免测试静默挂死）。 */
@@ -231,7 +403,7 @@ async function waitFor(predicate, timeoutMs = 15000, label = '条件') {
 }
 
 test('stdio 传输：子进程启动后能完成 initialize 握手并响应 tools/list', async () => {
-  const { child, state } = spawnBin();
+  const { child, state } = spawnShell();
   try {
     child.stdin.write(encodeFrame({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'spec', version: '0' } } }));
     child.stdin.write(encodeFrame({ jsonrpc: '2.0', method: 'notifications/initialized' }));
@@ -251,7 +423,7 @@ test('stdio 传输：子进程启动后能完成 initialize 握手并响应 tool
 });
 
 test('stdio 传输：客户端关闭 stdin 后子进程自行退出，不留孤儿', async () => {
-  const { child } = spawnBin();
+  const { child } = spawnShell();
   const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
   child.stdin.end();
 
@@ -317,6 +489,65 @@ test('--http 传输：缺少或错误 Bearer token 时返回 401', async () => {
 
 // ── 与守护进程的关系 ──
 
-test.todo('MCP 壳与 DSH 插件壳同时连着同一守护进程时，各自会话互不干扰');
-test.todo('browser_status 的 connections 计数能反映两个壳各自的连接数');
-test.todo('MCP 壳退出后守护进程的连接计数回落（不残留计数导致永不空闲回收）');
+test.todo('两个 MCP 壳同时连着同一守护进程时，各自上下文与 cookie 互不干扰');
+test('browser_status 的 connections 计数能反映两个壳各自的连接数', async (t) => {
+  if (!(await detectKernelOrSkip(t))) return;
+  // 两个壳必须共用同一个 root 才会连到同一个守护进程（守护靠 root 下的状态文件被发现）。
+  const root = makeRoot('mcp-browser-conn2-');
+  const shellA = spawnShell({ root, tag: 'A' });
+  const shellB = spawnShell({ root, tag: 'B' });
+
+  try {
+    const openedA = await toolCall(shellA, 'browser_open', {});
+    const unavailable = kernelUnavailableReason(openedA);
+    if (unavailable) {
+      t.skip(unavailable);
+      return;
+    }
+    assert.equal(openedA.ok, true, `A 开上下文失败：${JSON.stringify(openedA)}`);
+    // 只开会话未必建立 CDP 连接；真驱动一次（refresh）才会连上代理。
+    await toolCall(shellA, 'browser_navigate', { action: 'refresh' });
+
+    const openedB = await toolCall(shellB, 'browser_open', {});
+    assert.equal(openedB.ok, true, `B 开上下文失败：${JSON.stringify(openedB)}`);
+    await toolCall(shellB, 'browser_navigate', { action: 'refresh' });
+
+    const connections = await waitForConnections(shellA, 2);
+    assert.equal(connections, 2, '两个壳各持有一个 CDP 连接，计数应为 2');
+  } finally {
+    await endShell(shellA);
+    await endShell(shellB);
+    await stopDaemonFor(root);
+  }
+});
+
+test('MCP 壳退出后守护进程的 connections 计数回落（不残留计数导致永不空闲回收）', async (t) => {
+  if (!(await detectKernelOrSkip(t))) return;
+  const root = makeRoot('mcp-browser-conn0-');
+  const solo = spawnShell({ root, tag: 'solo' });
+
+  try {
+    const opened = await toolCall(solo, 'browser_open', {});
+    const unavailable = kernelUnavailableReason(opened);
+    if (unavailable) {
+      t.skip(unavailable);
+      return;
+    }
+    assert.equal(opened.ok, true, `开上下文失败：${JSON.stringify(opened)}`);
+    await toolCall(solo, 'browser_navigate', { action: 'refresh' });
+    // 先确认一个壳时确实有 1 个连接，否则「回落到 0」这条就没意义。
+    assert.equal(await waitForConnections(solo, 1), 1, '单壳时应为 1 个连接');
+  } finally {
+    await endShell(solo);
+    await stopDaemonFor(root);
+  }
+
+  // 壳已真退出：用一个新壳读状态（browser_status 只读状态文件，不建立 CDP 连接，所以不会把自己算进去）。
+  const probe = spawnShell({ root, tag: 'probe' });
+  try {
+    const after = await waitForConnections(probe, 0);
+    assert.equal(after, 0, '壳退出后连接计数必须回落（否则守护永远不空闲回收）');
+  } finally {
+    await endShell(probe);
+  }
+});

@@ -109,7 +109,10 @@ daemon.status() → {
   browserVersion: string | null,
   startedAt: string | null,      // ISO 时间
   idleMs: number,
-  connections: number            // 代理上的活跃连接数（空闲回收判据）
+  connections: number,           // 代理上的活跃连接数（空闲回收判据）
+  restartCount: number,          // 累计重启次数
+  lastRestartAt: string | null,  // 最近一次重启时间（ISO）
+  lastRestartReason: string | null // 'idle-timeout' | 'crashed' | 'manual' | 'crash-restart#N'
 }
 
 sessions.open({ viewport? }) → { ctx: 'c1' }
@@ -200,7 +203,12 @@ noexec 的存在意味着「探测可执行目录」是真实需求，但**不�
 ## 5. 观测日志（性能要求）
 
 - 写入：`observe.append(kind, entry)`；三流 `ops` / `console` / `network`；目录创建与大小走模块级缓存（每条都 mkdir/stat 属缺陷）。
-- 读取：`observe.read(kind, { lines })` **只读文件尾部窗口**；`total` 用「dev+ino+size+行数」增量计数；半行容错。
+- **ops 条目必须结构化**：`{ seq, at, action, ms, ok, ctx, tab, client, input, result, truncated?, fullLength? }`。
+  - `seq` 单调递增，是排序与翻页的唯一依据（`at` 并发写入可能乱序，实测观察到过）
+  - `tab` 填**实际生效的活动标签**，不是入参回显
+  - `result` **不允许只有键名列表**（实测踩过：`setValue` 记成 `"method,value,tag,type"`、`click` 记成 `"clicked,by,x,y"`，值与坐标全丢，事后无法复现操作）
+  - 守护生命周期用 `action: 'daemon'` + `{ event: started|stopped|crashed|restarted, pid, reason }`
+- 读取：`observe.read(kind, { lines, beforeSeq })` **tail 语义**（最新 N 条）+ `beforeSeq` 向前翻页；`total` 用「dev+ino+size+行数」增量计数；半行容错；按 `seq` 升序稳定排序。
 - **`lines` 必须夹取到 `MAX_READ_LINES = 200`**：不夹取等于允许「一次把整份 4MB 日志拉进内存」，与尾部窗口设计直接相悖（这是实现阶段抓到的真缺陷，已修）。
 - 上限：ops/console 各 1MB、network 2MB；超限保留尾部一半。
 
@@ -227,6 +235,8 @@ npm run test:l3   # --test-concurrency=1，带内核跑 L3 时必须用这个
 ```
 
 **为什么 L3 必须串行**：`node --test` 默认并行 4 个测试文件，每个文件里的 L3 用例都会起真 chrome ⇒ 4+ 个 chrome 同时跑会互相抢资源，表现为「不同用例轮着红、单独跑都过」。这是**测试资源竞争，不是产品缺陷**；串行一遍过。无内核时并行没问题（不启 chrome）。
+
+**成员并行改动期间的判读口径**：多人同时改 `core` 时跑全量可能撞到**半改状态**（例：`core/index.js` 已按新形状调 `sessions.activeWhere`，但进程加载的是旧形状）。判断标准是**同一断言单独重跑是否稳定**，不是一次全量的红绿——撞半改的特征是「隔一分钟重跑即绿」。遇到这类要等对方落盘，不要据此改自己的代码。
 
 **规格即验收清单**：`test/spec/*.spec.mjs` 的 `test.todo` 是实现目标；**不得删 todo、不得放宽断言**，改断言要说明理由并经 Lead 同意。
 

@@ -78,7 +78,12 @@ parameters: {
 }
 ```
 
-- `state` 返回：守护进程 pid/端口/内核版本、是否要求 token、上下文列表（各自标签数与活动标签）、空闲倒计时、`maxTabs`、下载目录、观测开关。
+- `state` 返回：守护进程 pid/端口/内核版本、是否要求 token、上下文列表（各自标签数与活动标签）、空闲倒计时、`maxTabs`、下载目录、观测开关，以及**重载可判字段**：
+  ```js
+  { restartCount, lastRestartAt, lastRestartReason }
+  ```
+  用途：调用方对比 `startedAt` 或直接看 `restartCount`，就能**当场**判断"刚才页面变空白是不是守护重启了"，不用先存一次再比。
+  （实测踩过：页面莫名 about:blank / tab id 不存在 / a11y 返回 0 节点，现象像三个 bug，实则守护刚重启。）
 - `challenge` 返回：`{ blocked: boolean, kind: 'cloudflare'|'recaptcha'|'hcaptcha'|'turnstile'|'generic'|null, markers: string[] }`。
 
 ### 2.2 `browser_open` — 开上下文/开标签
@@ -88,11 +93,27 @@ properties: {
   url:      { type: 'string', description: '可省略（http(s)）；省略则开空白页' },
   ctx:      { type: 'string', description: '在已有上下文里开新标签' },
   newTab:   { type: 'boolean', default: false },
+  brief:    { type: 'boolean', default: false, description: '同时返回页面概要（会多 2–3 次页面内求值，纯导航别开）' },
   viewport: { type: 'object', properties: { width: {type:'number'}, height: {type:'number'} } }
 }
 ```
 
 返回：`{ ok, ctx, tab, url, title }`。首次调用会按需自启守护进程（冷启动约 3 秒）。
+
+**`brief: true` 时**额外返回（顶层键不变，只是多一个 `brief`）：
+```js
+brief: {
+  interactiveCount: number,      // 可交互元素数；上限 200，超出时靠 truncated 体现，不保证是真实总数
+  headings: string[],            // 前 3 条标题文本（取自 a11y 的 role==='heading'）
+  textPreview: string,           // 正文前 200 字（按码点截，不走 UTF-16 slice）
+  truncated: boolean,            // 上述三项是否有裁剪
+  degraded?: boolean,            // 仅概要取数失败时出现（打开本身仍成功）
+  degradedReason?: string        // 降级原因
+}
+```
+- 省略 `brief` 或传 `false` 时，返回值必须与旧版**逐字节一致**（含键集合）。
+- 概要内容**不得包含本机绝对路径**（用 `<path>` 占位）。
+- 概要取数失败**不影响** `open` 本身：页面已经开好了，只是概要降级。
 
 ### 2.3 `browser_navigate` — 导航与视口内移动
 
@@ -160,11 +181,15 @@ properties: {
   fields: { type: 'object', description: 'mode=extract 用：字段名 → "选择器" 或 "选择器@属性"',
             additionalProperties: { type: 'string' } },
   target: { type: 'object', description: 'mode=value 用：读哪个控件的当前值' },
+  compact: { type: 'boolean', default: false, description: '压缩连续空白（仅 mode=content/markdown 且 format=txt/markdown 生效）' },
   ctx: { type: 'string' }, tab: { type: 'string' }
 }
 ```
 
 - `content` → `{ content, truncated }`；`markdown` → `{ content }`；`extract` → `{ items: Array<Record<string, string | null>> }`（容器内逐项提取，`sel@href` 取绝对地址；**每个 item 的键就是 `fields` 的键，取不到时值为 `null` 而不是省略键**）；`value` → `{ value, tag, type }`。
+- **`compact: true`**：3 个及以上连续换行压成 2 个（保留段落分隔，不把段落粘一起），并去掉行尾空白。
+  **只作用于 `mode=content`+`format=txt` 与 `mode=markdown`**；`format=html`（`<pre>` 的空白是语义）、`format=json`、`mode=extract` 的字段值一律不动——折叠它们会改语义或破坏结构。
+  `compact` 省略或为 `false` 时输出必须与不带该参数**逐字节一致**。
 - **旧 `browser_scrape` 的坑要保留为文档告警**：`selector` 必须是容器，字段选择器在其**内部**查找。
 
 ### 2.8 `browser_click` — 点击
@@ -175,9 +200,19 @@ properties: {
   x: { type: 'number' }, y: { type: 'number' },
   button: { type: 'string', enum: ['left','middle','right'], default: 'left' },
   clickCount: { type: 'number', default: 1 },
-  timeoutMs: { type: 'number', default: 30000 },
+  timeoutMs: { type: 'number', default: 10000 },
   ctx: { type: 'string' }, tab: { type: 'string' }
 }
+```
+
+**`timeoutMs` 默认 10000**（原 30000）：点错选择器时要干等半分钟，而这段时间页面往往已经被其他客户端或守护重启改掉了。需要更长的等待时显式传值。
+
+**选择器没命中时的报错必须带现场信息**（不能只回一句超时）：
+```js
+{ ok: false, error: {
+  code: 'BROWSER_TARGET_NOT_FOUND', message, hint,
+  context: { url, interactiveCount, similarSelectors?: string[] }
+} }
 ```
 
 ### 2.9 `browser_type` — 文本与按键
@@ -240,6 +275,7 @@ properties: {
 ```
 
 - `list` → `{ tabs: [{ id, url, title, active }] }`
+- `switch` → `{ action: 'switch', tab, url, title, active: true }` —— **切完必须读一次目标标签**回填 `url`/`title`，否则调用方无法确认"切到哪个页面了"（实测踩过：只回 `{action, tab, url:"", title:""}`）
 - `reset` → 关掉该上下文所有标签，开一个空白页（保留上下文与登录态）
 - `reset_context` → 关掉整个上下文（cookie 一起丢），下次调用重建
 
@@ -273,19 +309,54 @@ properties: {
 
 ```jsonc
 properties: {
-  action: { type: 'string', enum: ['logs','history','replay','clear'], default: 'logs' },
-  kind:   { type: 'string', enum: ['ops','console','network'], description: 'action=logs/clear 用' },
-  lines:  { type: 'number', default: 40 },
+  action: { type: 'string', enum: ['logs','entry','history','replay','clear'], default: 'logs' },
+  kind:   { type: 'string', enum: ['ops','console','network'], description: 'action=logs/clear/entry 用' },
+  lines:  { type: 'number', default: 40, description: '**tail 语义**：取最新 N 条（上限 200）' },
+  beforeSeq: { type: 'number', description: '翻页：只取 seq 小于它的 N 条（向前翻）' },
   keep:   { type: 'number', description: 'action=clear 时保留尾部条数（0=清空）' },
-  seq:    { type: 'number', description: 'action=replay 时必填（历史序号）' },
-  ctx: { type: 'string' }
+  seq:    { type: 'number', description: 'action=replay/entry 时必填' },
+  ctx: { type: 'string', description: '过滤：只看该上下文（logs 用）' },
+  client: { type: 'string', description: '过滤：只看该来源（logs 用）' }
 }
 ```
 
-- `logs` → `{ total, entries }`（尾部读，含 `total` 全量计数）
-- `history` → `{ entries }`（当前上下文操作账本，含耗时与成败）
+- `logs` → `{ total, entries }`：**tail 语义**（最新 `lines` 条），`total` 是全量行数而非返回条数；带 `beforeSeq` 时取更早的一页。
+- `entry` → `{ entry }`：按 `seq` 取单条**完整内容**（不受列表的截断影响）。
+- `history` → `{ entries }`（当前上下文操作账本）
 - `replay` → 按历史序号重放，仅 allowlist 动作（navigate/eval/click/type），其它报 `BROWSER_TARGET_INVALID`
 - `clear` → `{ cleared, kept }`
+
+### ops 条目结构（定死，别让每个动作自己拼字符串）
+
+```js
+{
+  seq: number,            // 单调递增，排序与翻页的唯一依据
+  at: string,             // ISO 时间，仅展示，不参与排序
+  action: string,         // navigate | click | setValue | evaluate | screenshot | type | daemon
+  ms: number, ok: boolean,
+  ctx: string, tab: string | null,   // tab 必须是**实际生效的活动标签**，不是入参回显
+  client: string,         // 来源标识，如 'mcp_browser#a3f2'（用于过滤别人的操作）
+  input?: object,         // 入参摘要
+  result?: object | string, // 结果摘要——**结构化或截断字符串，绝不允许只有键名**
+  truncated?: boolean,    // 是否裁剪过
+  fullLength?: number     // 原始长度（truncated 时给）
+}
+```
+
+**各动作的摘要要求**（实测踩过的坑，必须照做）：
+- `setValue` → `{ target, valueLength, valuePrefix }`（值截断 40 字）——**不能只记 `"method,value,tag,type"` 这种键名列表**
+- `click` → `{ by, x, y, target }`——坐标不能丢
+- `navigate` → `{ action, url }`
+- `evaluate` → `{ scriptLength, valuePrefix }`
+
+**守护生命周期事件**（同一账本，`action: 'daemon'`）：
+```js
+{ seq, at, action: 'daemon', event: 'started'|'stopped'|'crashed'|'restarted',
+  pid, reason }   // reason 例：'idle-timeout' | 'manual-stop' | 'exit:1' | 'signal:SIGTRAP' | 'crash-restart#2'
+```
+这是**开发期自证能力**的核心：页面突然变空白、tab id 不存在、a11y 返回 0 节点——看一眼账本就知道是不是守护刚重启，不用猜三个 bug。
+
+**读取排序**：按 `seq` 升序稳定排序（时间戳并发写入时可能乱序，实测观察到过一次 `at` 非单调）。
 
 ### 2.16 `browser_auth` — 登录态存取
 

@@ -1,0 +1,8 @@
+node_modules/
+*.log
+.run/
+dist/
+.DS_Store
+
+# 客户端半边是构建产物（源码在 ui/client-parts/，由 scripts/build-client.mjs 拼接生成）
+ui/client.js

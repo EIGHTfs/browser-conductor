@@ -1,11 +1,11 @@
-# mcp-browser
+# browser-conductor
 
 自托管浏览器能力包：一份实现，两张协议面，客户端形态自由。
 
 - **MCP 面**（给 AI）：`npx browser-conductor`，stdio。任何 MCP 客户端可用。
 - **HTTP 面**（给客户端）：本地 `/api/v1/*`，回环 + Bearer token。网页、移动端、桌面壳、脚本都走它。
 
-完整契约见 `docs/contract-proposal.md`（16 个工具的 schema 与 HTTP 路由）；包内分层见 `docs/internal-api.md`。
+完整契约见 `docs/contract-proposal.md`（7 个工具的 schema 与 HTTP 路由）；包内分层见 `docs/internal-api.md`。
 
 ## 工具
 
@@ -70,15 +70,17 @@ L3 用例需要真内核；未检测到内核时自动跳过并说明原因。
 
 ## 文档
 
+以下文档在仓库 `docs/` 下，**不随 npm 包发布**：
+
 | 文件 | 内容 |
 |---|---|
-| `docs/contract-proposal.md` | 16 个工具 schema、HTTP 路由、错误码 |
+| `docs/contract-proposal.md` | 7 个工具 schema、HTTP 路由、错误码 |
 | `docs/internal-api.md` | 包内分层、service 门面、返回结构 |
-| `docs/redesign-proposal.md` | 架构取舍与阶段 |
-| `docs/history-lessons.md` | 参考实现踩过的坑与我们的覆盖状态 |
+| `docs/redesign-proposal.md` | 架构取舍 |
+| `docs/history-lessons.md` | 历史缺陷与我们的覆盖状态 |
 | `docs/audit-notes.md` | 静态审计误报的判定标准 |
 | `docs/team-roles.md` | 分工与边界 |
 
 ## 许可
 
-MIT。
+MIT

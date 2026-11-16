@@ -86,8 +86,8 @@ test('bin/ 下两个入口在 tarball 里保留可执行位', () => {
   }
 });
 
-test('package.json 的 exports 只有 . / ./mcp / ./http / ./package.json 四个键', () => {
-  assertDeepEqualSet(Object.keys(PACKAGE_JSON.exports ?? {}), ['.', './mcp', './http', './package.json']);
+test('package.json 的 exports 只有 . / ./mcp / ./http / ./dsh / ./package.json 五个键', () => {
+  assertDeepEqualSet(Object.keys(PACKAGE_JSON.exports ?? {}), ['.', './mcp', './http', './dsh', './package.json']);
 });
 
 test('dependencies 为空；驱动依赖走 optionalDependencies 或 peerDependencies', () => {

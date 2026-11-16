@@ -1,28 +1,47 @@
 {
   "name": "browser-conductor",
   "version": "0.0.1",
-  "description": "自托管的浏览器 MCP server + DSH 插件：单例 CDP 守护进程跑在回环 token 代理之后，16 个按任务切分的工具，观测日志可读。任何 MCP 客户端都能用。",
-  "type": "module",
+  "description": "自托管浏览器能力包：单例 CDP 守护跑在回环 token 代理之后，7 个工具（1 个多步流程 + 6 个读工具），带操作账本与守护生命周期事件。同一套能力出 MCP 与 HTTP 两面。",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/EIGHTfs/browser-conductor.git"
+  },
+  "homepage": "https://github.com/EIGHTfs/browser-conductor#readme",
+  "bugs": {
+    "url": "https://github.com/EIGHTfs/browser-conductor/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "browser",
+    "browser-automation",
+    "cdp",
+    "headless-chrome",
+    "ai-agent"
+  ],
   "engines": {
     "node": ">=20"
   },
-  "bin": {
-    "browser-conductor": "bin/mcp-browser.mjs"
-  },
+  "type": "module",
   "main": "./lib/index.js",
   "exports": {
     ".": "./lib/index.js",
     "./mcp": "./lib/mcp/server.mjs",
     "./http": "./lib/http/server.mjs",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./dsh": "./lib/dsh/index.mjs"
+  },
+  "bin": {
+    "browser-conductor": "bin/mcp-browser.mjs"
   },
   "files": [
     "bin",
     "lib",
     "README.md",
     "LICENSE",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "cordis.patch.yml"
   ],
   "scripts": {
     "test": "node --test test/spec/*.spec.mjs",
@@ -33,13 +52,18 @@
     "spec:import": "node scripts/import-legacy-spec.mjs",
     "spec:count": "node scripts/spec-count.mjs"
   },
-  "dependencies": {},
   "peerDependencies": {
     "playwright-core": ">=1.40.0"
   },
   "peerDependenciesMeta": {
     "playwright-core": {
       "optional": true
+    }
+  },
+  "dependencies": {},
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
     }
   }
 }

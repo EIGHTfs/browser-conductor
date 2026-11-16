@@ -9,8 +9,7 @@
   },
   "bin": {
     "browser-conductor": "bin/mcp-browser.mjs",
-    "mcp-browser": "bin/mcp-browser.mjs",
-    "browsersvc": "bin/browsersvc.mjs"
+    "mcp-browser": "bin/mcp-browser.mjs"
   },
   "main": "./lib/index.js",
   "exports": {

@@ -18,6 +18,7 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 import { buildToolTable } from '../../lib/index.js';
+import { createClientSession } from '../../lib/mcp/client-session.mjs';
 import { createDispatcher, encodeFrame, serveStdio } from '../../lib/mcp/server.mjs';
 
 const SERVER_INFO = { name: 'mcp-browser', version: '0.0.1' };
@@ -490,23 +491,43 @@ test('observe action=replay：拒绝白名单外动作时把可重放清单写�
  */
 function fakeConductorService({ failOn = null } = {}) {
   const calls = [];
+  /**
+   * 假能力层要模拟"page 层记账"这条契约：真实 core 的 instrumentPage 见到 `__index` 会写一条
+   * `action:'conductor'`；假实现不模拟这一层，就只剩工具层为非 page 动作（open/tabs）记的那条，
+   * 测试会误以为"漏记一步"。
+   */
+  const withLedger = (name, fn) => async (ctxRef = {}, params = {}) => {
+    const result = await fn(ctxRef, params);
+    if (Number.isInteger(params?.__index)) {
+      calls.push(['append', 'ops', { action: 'conductor', step: params.__step ?? name, index: params.__index, ok: true, result: result ?? null }]);
+    }
+    return result;
+  };
   const page = {
-    async navigate(ctxRef, params) { calls.push(['navigate', ctxRef, params]); return { action: params.action ?? 'goto', url: params.url ?? '' }; },
-    async wait(ctxRef, params) { calls.push(['wait', ctxRef, params]); return { ready: true, reason: 'loaded' }; },
-    async click(ctxRef, params) {
+    navigate: withLedger('navigate', async (ctxRef, params) => { calls.push(['navigate', ctxRef, params]); return { action: params.action ?? 'goto', url: params.url ?? '' }; }),
+    wait: withLedger('wait', async (ctxRef, params) => { calls.push(['wait', ctxRef, params]); return { ready: true, reason: 'loaded' }; }),
+    click: withLedger('click', async (ctxRef, params) => {
       calls.push(['click', ctxRef, params]);
       if (failOn === 'click') { const error = new Error('定位不到元素'); error.code = 'BROWSER_TARGET_NOT_FOUND'; throw error; }
       return { clicked: true };
-    },
-    async snapshot() { calls.push(['snapshot']); return { url: 'about:blank', title: 'T', elements: [], truncated: false }; },
-    async read() { calls.push(['read']); return { content: 'x', truncated: false }; },
-    async a11y() { calls.push(['a11y']); return { count: 0, nodes: [], truncated: false }; },
+    }),
+    snapshot: withLedger('snapshot', async () => { calls.push(['snapshot']); return { url: 'about:blank', title: 'T', elements: [], truncated: false }; }),
+    read: withLedger('read', async () => { calls.push(['read']); return { content: 'x', truncated: false }; }),
+    a11y: withLedger('a11y', async () => { calls.push(['a11y']); return { count: 0, nodes: [], truncated: false }; }),
   };
   const service = {
     sessions: { async open({ viewport } = {}) { calls.push(['open', viewport ?? null]); return { ctx: 'c9' }; }, async close() { return { ctx: 'c9', closed: true }; }, async list() { return [{ ctx: 'c9', tabs: 1, active: 't1' }]; }, async get() { return { ctx: 'c9', tabs: [], active: null }; } },
     tabs: { async list() { return [{ tab: 't9', url: 'about:blank', title: '', active: true }]; }, async open() { return { ctx: 'c9', tab: 't9' }; }, async switch() { return { tab: 't9' }; }, async close() { return true; }, async reset() { return { ctx: 'c9', tab: 't9', tabs: [] }; } },
     page,
-    observe: { append(kind, entry) { calls.push(['append', kind, entry]); }, async read() { return { total: 0, entries: [] }; }, async entry() { return null; }, async clear() { return { cleared: 0, kept: 0 }; } },
+    observe: {
+      append(kind, entry) { calls.push(['append', kind, entry]); },
+      // 编排层唯一记账入口（task-12）：真实 core 会补上 action:'conductor' 与 at/client，
+      // 假实现至少要把 action 补上（否则断言会误判成"动作名不对"）
+      step(entry) { calls.push(['append', 'ops', { action: 'conductor', ...entry }]); },
+      async read() { return { total: 0, entries: [] }; },
+      async entry() { return null; },
+      async clear() { return { cleared: 0, kept: 0 }; },
+    },
     config: { snapshot() { return { root: sandboxRoot, idleMs: 1000, maxTabs: 5, downloadDir: `${sandboxRoot}/d`, captureConsole: true, captureNetwork: true, viewport: { width: 800, height: 600 } }; } },
     async close() {},
   };
@@ -624,6 +645,123 @@ test('conductor 顶层 ctx 是默认值，step 级 ctx/tab 可覆盖', async () 
   const waits = calls.filter(([name]) => name === 'wait').map(([, ctxRef]) => ctxRef);
   assert.deepEqual(waits[0], { ctx: 'c-default' }, '第一步应吃顶层默认 ctx');
   assert.deepEqual(waits[1], { ctx: 'c-override', tab: 't-override' }, '第二步应覆盖成自己的 ctx/tab');
+});
+
+// ── 每个 MCP 客户端一个隐式默认 ctx（task-14） ──
+
+/**
+ * 同进程两个「客户端」：这是**真正会串上下文**的场景（一个进程 = 一份会话表，
+ * 省略 ctx 会回落到「最近活跃上下文」，于是 B 一 open 就顶掉 A 的落脚点）。
+ * 用真 service + 两个 client session + 两个 dispatcher 精确复现这个面。
+ */
+test('同进程两个客户端各有默认 ctx：漏传 ctx 不会串到对方上下文', { timeout: 180_000 }, async (t) => {
+  if (!(await detectKernelOrSkip(t))) return;
+  await retryOnTransport(async () => {
+    const { createService } = await import('../../lib/core/index.js');
+    const { resolveConfig } = await import('../../lib/core/config.mjs');
+    const { detectKernels } = await import('../../lib/shared/detect-browser-kernel.mjs');
+    const kernel = detectKernels(process.env, existsSync)[0];
+    const root = makeRoot('mcp-browser-two-clients-');
+    const service = await createService({
+      config: resolveConfig({ root, kernel: kernel.path, port: 0, idleMs: 120_000, startTimeoutMs: 30_000 }, process.env),
+    });
+    const tools = await buildToolTable(service);
+    const sessionA = createClientSession({ service, clientId: 'A' });
+    const sessionB = createClientSession({ service, clientId: 'B' });
+    const dispatcherA = createDispatcher({ tools, serverInfo: SERVER_INFO, session: sessionA });
+    const dispatcherB = createDispatcher({ tools, serverInfo: SERVER_INFO, session: sessionB });
+    const callToolOn = async (dispatcher, name, args = {}) => {
+      const frame = await dispatcher.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+      if (frame.error) throw new Error(JSON.stringify(frame.error));
+      return JSON.parse(frame.result.content[0].text);
+    };
+
+    try {
+      await service.daemon.ensure();
+
+      // ① 两个客户端各调一次**不带 ctx** 的 open → 两个不同的 ctx（同一进程内 id 才有可比性）
+      const openA = await callToolOn(dispatcherA, 'conductor', { steps: { action: 'open' } });
+      const openB = await callToolOn(dispatcherB, 'conductor', { steps: { action: 'open' } });
+      assert.equal(openA.ok, true, JSON.stringify(openA).slice(0, 200));
+      assert.equal(openB.ok, true, JSON.stringify(openB).slice(0, 200));
+      assert.ok(openA.ctx && openB.ctx);
+      assert.notEqual(openA.ctx, openB.ctx, `两个客户端不该共用同一个默认 ctx（A=${openA.ctx}, B=${openB.ctx}）`);
+
+      // ④ status 能查到「我的默认 ctx」
+      const statusA = await callToolOn(dispatcherA, 'status', { action: 'state' });
+      assert.equal(statusA.defaultCtx, openA.ctx, `A 的 status.defaultCtx 应为 ${openA.ctx}，实际 ${JSON.stringify(statusA.defaultCtx)}`);
+      const statusB = await callToolOn(dispatcherB, 'status', { action: 'state' });
+      assert.equal(statusB.defaultCtx, openB.ctx);
+
+      // ② 不带 ctx 的 snapshot 落在自己的 ctx 上（B 后开的上下文不能把 A 顶掉）
+      const snapA = await callToolOn(dispatcherA, 'snapshot', {});
+      assert.equal(snapA.ok, true, JSON.stringify(snapA).slice(0, 200));
+      assert.equal(snapA.ctx, openA.ctx, `漏传 ctx 必须落在自己的默认 ctx，实际 ${JSON.stringify(snapA.ctx)}`);
+      const snapB = await callToolOn(dispatcherB, 'snapshot', {});
+      assert.equal(snapB.ctx, openB.ctx);
+
+      // ③ 显式 ctx 仍生效，且可跨客户端操作（既有能力，不能因为隐式默认而禁止）
+      const crossSnap = await callToolOn(dispatcherA, 'snapshot', { ctx: openB.ctx });
+      assert.equal(crossSnap.ok, true, JSON.stringify(crossSnap).slice(0, 200));
+      assert.equal(crossSnap.ctx, openB.ctx, '显式 ctx 优先，返回值要回填实际生效的那个');
+
+      // ⑤ 一个客户端会话释放（=壳退出）→ 另一个不受影响
+      await sessionA.release();
+      assert.equal(sessionA.defaultCtx, null, '释放后自己的默认 ctx 应清空');
+      const snapB2 = await callToolOn(dispatcherB, 'snapshot', {});
+      assert.equal(snapB2.ok, true);
+      assert.equal(snapB2.ctx, openB.ctx, 'A 释放不该动 B 的默认 ctx');
+      const statusB2 = await callToolOn(dispatcherB, 'status', { action: 'state' });
+      assert.equal(statusB2.defaultCtx, openB.ctx);
+    } finally {
+      await sessionA.release().catch(() => {});
+      await sessionB.release().catch(() => {});
+      await service.daemon.stop().catch(() => {});
+      await service.close().catch(() => {});
+    }
+  });
+});
+
+test('跨进程两个 stdio 壳：各自钉住自己的默认 ctx，互不影响', { timeout: 240_000 }, async (t) => {
+  // 注：ctx id 是**进程内**标签（internal-api §2.1），两个壳可能都叫 c1——它们本来就是不同的底层上下文，
+  // 所以这里比的是「各自 status.defaultCtx 与自己实际落到的一致」，不是比较两个壳的 id 字符串。
+  if (!(await detectKernelOrSkip(t))) return;
+  await retryOnTransport(async () => {
+    const root = makeRoot('mcp-browser-default-ctx-');
+    const shellA = spawnShell({ root, tag: 'A' });
+    const shellB = spawnShell({ root, tag: 'B' });
+
+    try {
+      const openA = await shellStep(shellA, 'open', {});
+      const openB = await shellStep(shellB, 'open', {});
+      assert.equal(openA.payload.ok, true, JSON.stringify(openA.payload).slice(0, 200));
+      assert.equal(openB.payload.ok, true, JSON.stringify(openB.payload).slice(0, 200));
+
+      const statusA = await toolCall(shellA, 'status', { action: 'state' });
+      const statusB = await toolCall(shellB, 'status', { action: 'state' });
+      assert.equal(statusA.defaultCtx, openA.result.ctx, 'A 的默认 ctx 就是它 open 出来的那个');
+      assert.equal(statusB.defaultCtx, openB.result.ctx);
+
+      // 漏传 ctx 的调用落在自己的默认 ctx（返回值回填实际生效的 ctx）
+      const snapA = await toolCall(shellA, 'snapshot', {});
+      assert.equal(snapA.ctx, statusA.defaultCtx);
+      const snapB = await toolCall(shellB, 'snapshot', {});
+      assert.equal(snapB.ctx, statusB.defaultCtx);
+
+      // A 退出后 B 的默认 ctx 不受影响
+      const exitA = await endShell(shellA);
+      assert.equal(exitA.code, 0);
+      const statusB2 = await toolCall(shellB, 'status', { action: 'state' });
+      assert.equal(statusB2.defaultCtx, statusB.defaultCtx, 'A 退出不该动 B 的默认 ctx');
+      const snapB2 = await toolCall(shellB, 'snapshot', {});
+      assert.equal(snapB2.ok, true);
+      assert.equal(snapB2.ctx, statusB.defaultCtx);
+    } finally {
+      await endShell(shellA).catch(() => {});
+      await endShell(shellB).catch(() => {});
+      await stopDaemonFor(root);
+    }
+  });
 });
 
 // ── 传输 ──
@@ -1025,4 +1163,135 @@ test('MCP 壳退出后守护进程的 connections 计数回落（不残留计数
     await endShell(probe);
   }
   });
+});
+
+// ── 省往返 / 省 token 的三条改进（task-13） ────────────────────────────────
+//
+// 判据不是"能跑通"，而是「真的只多调一次」与「省略参数时逐字节不变」。
+
+/** 带计数的假能力层：用来证明 open{elements:true} 没有额外多抓 snapshot。 */
+function countingService({ nodes = 3 } = {}) {
+  const service = fakeService();
+  const calls = { snapshot: 0, a11y: 0, read: 0 };
+  service.page.snapshot = async () => {
+    calls.snapshot += 1;
+    return {
+      url: 'https://a.test/',
+      title: 'A',
+      elements: Array.from({ length: nodes }, (_unused, index) => ({
+        ref: index + 1,
+        kind: index === 0 ? 'button' : 'link',
+        label: `项目${index + 1}`,
+        selector: `#item-${index + 1}`,
+        x: 10 * index,
+        y: 20 + index,
+      })),
+      truncated: false,
+    };
+  };
+  service.page.a11y = async () => {
+    calls.a11y += 1;
+    return {
+      count: nodes,
+      nodes: Array.from({ length: nodes }, (_unused, index) => ({
+        ref: index + 1,
+        role: index === 0 ? 'button' : 'link',
+        name: `项目${index + 1}`,
+        value: null,
+        states: index === 0 ? ['expanded'] : [],
+        depth: 1,
+        x: 100 + index,
+        y: 200 + index,
+      })),
+      truncated: false,
+    };
+  };
+  service.page.read = async () => {
+    calls.read += 1;
+    return { content: '正文内容', truncated: false };
+  };
+  return { service, calls };
+}
+
+test('read 的工具描述把 extract 说清楚（抓列表别写 eval）', async () => {
+  const table = await buildToolTable(fakeService());
+  const readTool = table.find((tool) => tool.name === 'read');
+  assert.ok(readTool, '应有 read 工具');
+  const description = String(readTool.description ?? '');
+  assert.match(description, /extract/, '描述里必须出现 extract');
+  assert.match(description, /抓列表|列表/, `描述应写明"抓列表用它"，实际：${description.slice(0, 200)}`);
+  assert.match(description, /eval/, `描述应提醒"别写 eval"，实际：${description.slice(0, 200)}`);
+  assert.match(description, /container|容器/, '描述要保留"selector 是容器"的提醒');
+  assert.match(description, /@href|@attr|@属性/, '描述要说明 @属性 取属性');
+});
+
+test('open{elements:true} 内联可交互元素，且只调用一次 snapshot', async () => {
+  const { service, calls } = countingService({ nodes: 3 });
+  const table = await buildToolTable(service);
+  const openTool = table.find((tool) => tool.name === 'conductor');
+  // open 现在是 conductor 的步骤动作：走 steps=open 调用
+  const response = await openTool.run({ steps: [{ action: 'open', url: 'https://a.test/', elements: true }] });
+  assert.equal(response.ok, true, JSON.stringify(response).slice(0, 300));
+
+  const stepResult = response.steps[0].result;
+  assert.ok(Array.isArray(stepResult.brief?.elements), `brief.elements 应是数组：${JSON.stringify(stepResult).slice(0, 300)}`);
+  assert.ok(stepResult.brief.elements.length > 0, 'elements 不应为空');
+  const first = stepResult.brief.elements[0];
+  for (const key of ['ref', 'label', 'x', 'y']) {
+    assert.ok(key in first, `首项缺 ${key}：${JSON.stringify(first)}`);
+  }
+  assert.equal(calls.snapshot, 1, `elements:true 只能抓一次 snapshot，实际 ${calls.snapshot} 次`);
+});
+
+test('open 省略 elements 时返回值不含 elements（向后兼容）', async () => {
+  const { service } = countingService();
+  const table = await buildToolTable(service);
+  const openTool = table.find((tool) => tool.name === 'conductor');
+
+  const withoutBrief = await openTool.run({ steps: [{ action: 'open', url: 'https://a.test/' }] });
+  assert.equal(withoutBrief.ok, true);
+  const plain = withoutBrief.steps[0].result;
+  assert.equal(plain.brief, undefined, `省略 brief/elements 时不该有 brief：${JSON.stringify(plain)}`);
+
+  const withBrief = await openTool.run({ steps: [{ action: 'open', url: 'https://a.test/', brief: true }] });
+  const brief = withBrief.steps[0].result.brief;
+  assert.ok(brief, 'brief:true 应有 brief');
+  assert.equal(brief.elements, undefined, `brief 里不该出现 elements（未要求时）：${JSON.stringify(brief)}`);
+  assert.deepEqual(Object.keys(brief).sort(), ['headings', 'interactiveCount', 'textPreview', 'truncated'], `brief 字段集应不变：${JSON.stringify(Object.keys(brief))}`);
+});
+
+test("a11y{format:'line'} 返回紧凑行式，每行格式固定", async () => {
+  const { service } = countingService({ nodes: 3 });
+  const table = await buildToolTable(service);
+  const a11yTool = table.find((tool) => tool.name === 'a11y');
+  const response = await a11yTool.run({ format: 'line' });
+  assert.equal(response.ok, true, JSON.stringify(response).slice(0, 300));
+  assert.ok(Array.isArray(response.lines), `lines 应是数组：${JSON.stringify(response).slice(0, 200)}`);
+  assert.equal(response.lines.length, 3);
+  for (const line of response.lines) {
+    assert.match(line, /^\[\d+\] \w+: .+ \(\d+,\d+\)( \[.*\])?$/, `行格式不符：${line}`);
+  }
+  assert.ok(response.lines[0].includes('[expanded]'), `有 states 时应追加：${response.lines[0]}`);
+});
+
+test("a11y 省略 format 时仍返回 nodes（逐字节兼容）", async () => {
+  const { service } = countingService({ nodes: 2 });
+  const table = await buildToolTable(service);
+  const a11yTool = table.find((tool) => tool.name === 'a11y');
+  const implicit = await a11yTool.run({});
+  const explicit = await a11yTool.run({ format: 'json' });
+  assert.ok(Array.isArray(implicit.nodes), '默认应返回 nodes');
+  assert.equal(implicit.nodes.length, 2);
+  assert.equal(JSON.stringify(implicit), JSON.stringify(explicit), '省略 format 与 format:json 必须逐字节一致');
+  assert.equal(implicit.lines, undefined, '默认格式不该出现 lines');
+});
+
+test('同一页面 line 行数 === json 的 nodes.length', async () => {
+  const { service } = countingService({ nodes: 5 });
+  const table = await buildToolTable(service);
+  const a11yTool = table.find((tool) => tool.name === 'a11y');
+  const line = await a11yTool.run({ format: 'line' });
+  const json = await a11yTool.run({ format: 'json' });
+  assert.equal(line.lines.length, json.nodes.length, `行数与节点数必须一致：${line.lines.length} vs ${json.nodes.length}`);
+  assert.equal(line.count, json.count);
 });

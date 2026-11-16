@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { after, test } from 'node:test';
 
 import { detectKernels } from '../../lib/shared/detect-browser-kernel.mjs';
+import { buildToolTable } from '../../lib/index.js';
 
 const L3_KERNEL = detectKernels(process.env, existsSync)[0] ?? null;
 const L3_PLAYWRIGHT = await (async () => {
@@ -176,7 +177,9 @@ test('每步 ops 都带 index 且顺序与执行顺序一致', { skip: L3_SKIP |
     const withIndex = history.filter((entry) => Number.isInteger(entry.index));
     const tail = withIndex.slice(-3);
     assert.deepEqual(tail.map((entry) => entry.index), [0, 1, 2], `index 必须按执行顺序：${JSON.stringify(tail.map((entry) => entry.index))}`);
-    assert.deepEqual(tail.map((entry) => entry.action), ['navigate', 'snapshot', 'read']);
+    // 记账形状：action 固定 conductor，原动作名进 step（一条动作只进一条账）
+    assert.deepEqual(tail.map((entry) => entry.action), ['conductor', 'conductor', 'conductor']);
+    assert.deepEqual(tail.map((entry) => entry.step), ['navigate', 'snapshot', 'read']);
     void root;
   });
 });
@@ -201,4 +204,160 @@ test('顶层 ctx 被 step 级覆盖', { skip: L3_SKIP || undefined }, async () =
     await service.sessions.close(first.ctx).catch(() => {});
     await service.sessions.close(second.ctx).catch(() => {});
   }
+});
+
+// ── 记账三处合一（工具层 conductor） ────────────────────────────────────────
+//
+// 判据：一条动作只能进账本一条，且字段齐全（at/client/step/index）；结果必须是摘要
+// （screenshot 不能把 base64 灌进账本），超长字段必须被明确省略而不是静默截断。
+
+/** 取某个 ctx 的 conduction（action='conductor'）条目。 */
+async function conductorEntries(service, ctx) {
+  const rows = await service.history.list(ctx, { limit: 200 });
+  return rows.filter((entry) => entry.action === 'conductor');
+}
+
+test('conductor 跑 3 步 → 账本恰好 3 条 conductor 条目，字段齐全', { skip: L3_SKIP || undefined }, async () => {
+  const { service, origin } = await ensureService();
+  const tools = await buildToolTable(service);
+  const conductor = tools.find((tool) => tool.name === 'conductor');
+  const opened = await service.sessions.open({});
+  try {
+    const response = await conductor.run({
+      ctx: opened.ctx,
+      steps: [
+        { action: 'navigate', url: `${origin}/a` },
+        { action: 'wait', selector: '#b', timeoutMs: 5_000 },
+        { action: 'click', target: { by: 'css', value: '#b' } },
+      ],
+    });
+    assert.equal(response.ok, true, JSON.stringify(response).slice(0, 300));
+
+    const entries = await conductorEntries(service, opened.ctx);
+    assert.equal(entries.length, 3, `三步应恰好 3 条（双写会变 6 条），实际 ${entries.length}：${JSON.stringify(entries.map((entry) => entry.step))}`);
+    assert.deepEqual(entries.map((entry) => entry.index), [0, 1, 2], `index 顺序不对：${JSON.stringify(entries.map((entry) => entry.index))}`);
+    assert.deepEqual(entries.map((entry) => entry.step), ['navigate', 'wait', 'click'], `step 应记原动作名：${JSON.stringify(entries.map((entry) => entry.step))}`);
+    for (const entry of entries) {
+      assert.equal(typeof entry.at, 'string', '每条必须有 at');
+      assert.ok(Number.isFinite(Date.parse(entry.at)), `at 应可解析：${entry.at}`);
+      assert.equal(typeof entry.client, 'string', '每条必须有 client');
+    }
+    // at 严格单调（可按时间排序，不会因为缺 at 浮到两端）
+    const times = entries.map((entry) => Date.parse(entry.at));
+    assert.deepEqual(times, [...times].sort((left, right) => left - right), `at 必须单调递增：${JSON.stringify(entries.map((entry) => entry.at))}`);
+  } finally {
+    await service.sessions.close(opened.ctx).catch(() => {});
+  }
+});
+
+test('按 client 过滤能取到 conductor 条目', { skip: L3_SKIP || undefined }, async () => {
+  const { service, origin } = await ensureService();
+  const tools = await buildToolTable(service);
+  const conductor = tools.find((tool) => tool.name === 'conductor');
+  const opened = await service.sessions.open({});
+  try {
+    const response = await conductor.run({ ctx: opened.ctx, steps: [{ action: 'navigate', url: `${origin}/client-filter` }] });
+    assert.equal(response.ok, true);
+    const entries = await conductorEntries(service, opened.ctx);
+    assert.ok(entries.length >= 1);
+    const client = entries.at(-1).client;
+    const filtered = await service.observe.read('ops', { lines: 50, client });
+    assert.ok(filtered.entries.some((entry) => entry.action === 'conductor' && entry.client === client), `按 client=${client} 过滤应取到 conductor 条目`);
+  } finally {
+    await service.sessions.close(opened.ctx).catch(() => {});
+  }
+});
+
+test('screenshot 步骤：账本 result 不含 base64，entry 读取 < 5000 字符', { skip: L3_SKIP || undefined }, async () => {
+  const { service, origin } = await ensureService();
+  const tools = await buildToolTable(service);
+  const conductor = tools.find((tool) => tool.name === 'conductor');
+  const opened = await service.sessions.open({});
+  try {
+    const response = await conductor.run({
+      ctx: opened.ctx,
+      steps: [
+        { action: 'navigate', url: `${origin}/shot` },
+        { action: 'screenshot', format: 'png' },
+      ],
+    });
+    assert.equal(response.ok, true, JSON.stringify(response).slice(0, 300));
+
+    const entries = await conductorEntries(service, opened.ctx);
+    const shot = entries.find((entry) => entry.step === 'screenshot');
+    assert.ok(shot, `应有 screenshot 的 conductor 条目：${JSON.stringify(entries.map((entry) => entry.step))}`);
+    assert.equal(shot.result?.data, undefined, '账本里不得存 base64 data');
+    assert.ok(shot.result && typeof shot.result === 'object', 'result 应是结构化摘要');
+    assert.equal(typeof shot.result.format, 'string');
+    assert.equal(typeof shot.result.width, 'number');
+
+    const full = await service.observe.entry('ops', shot.seq);
+    assert.ok(JSON.stringify(full).length < 5000, `单条条目应远小于 5000 字符，实际 ${JSON.stringify(full).length}`);
+  } finally {
+    await service.sessions.close(opened.ctx).catch(() => {});
+  }
+});
+
+test('超长单字段被明确省略（<omitted len=...> + omitted:true）', { skip: L3_SKIP || undefined }, async () => {
+  const { service, origin } = await ensureService();
+  const tools = await buildToolTable(service);
+  const conductor = tools.find((tool) => tool.name === 'conductor');
+  const opened = await service.sessions.open({});
+  try {
+    const longScript = `return ${JSON.stringify('x'.repeat(5_000))};`;
+    const response = await conductor.run({
+      ctx: opened.ctx,
+      steps: [
+        { action: 'navigate', url: `${origin}/big` },
+        { action: 'eval', script: longScript },
+      ],
+    });
+    assert.equal(response.ok, true, JSON.stringify(response).slice(0, 300));
+
+    const entries = await conductorEntries(service, opened.ctx);
+    const evalEntry = entries.find((entry) => entry.step === 'eval');
+    assert.ok(evalEntry, '应有 eval 的 conductor 条目');
+    assert.equal(evalEntry.omitted, true, `超长字段应标 omitted:true：${JSON.stringify(evalEntry).slice(0, 300)}`);
+    const serialized = JSON.stringify(evalEntry.input ?? {});
+    assert.match(serialized, /<omitted len=\d+>/, `超长字段应替换成 <omitted len=N>，实际 ${serialized.slice(0, 200)}`);
+    assert.ok(serialized.length < 5000, '省略后条目应该很小');
+  } finally {
+    await service.sessions.close(opened.ctx).catch(() => {});
+  }
+});
+
+test('conductor 顶层 viewport：在任何 step 之前设好，且返回里体现', { skip: L3_SKIP || undefined }, async () => {
+  const { service, origin } = await ensureService();
+  const tools = await buildToolTable(service);
+  const conductor = tools.find((tool) => tool.name === 'conductor');
+
+  const withViewport = await conductor.run({
+    viewport: { width: 800, height: 600 },
+    steps: [
+      { action: 'open', url: `${origin}/vp` },
+      { action: 'eval', script: 'return [window.innerWidth, window.innerHeight];' },
+    ],
+  });
+  assert.equal(withViewport.ok, true, JSON.stringify(withViewport).slice(0, 300));
+  assert.ok(withViewport.viewport, `顶层应回报 viewport：${JSON.stringify(withViewport).slice(0, 300)}`);
+  assert.deepEqual(withViewport.viewport, { width: 800, height: 600, clamped: false });
+  const measured = withViewport.steps[1].result?.value;
+  assert.deepEqual(measured, [800, 600], `viewport 必须在 open 之前就生效：${JSON.stringify(measured)}`);
+  await service.sessions.close(withViewport.ctx).catch(() => {});
+
+  // 省略时返回值不含该字段（向后兼容）
+  const withoutViewport = await conductor.run({ steps: [{ action: 'open' }] });
+  assert.equal(withoutViewport.ok, true);
+  assert.equal('viewport' in withoutViewport, false, `省略 viewport 时不该出现该字段：${JSON.stringify(Object.keys(withoutViewport))}`);
+  await service.sessions.close(withoutViewport.ctx).catch(() => {});
+
+  // 越界：clamped:true 且实际生效的是夹取值
+  const clamped = await conductor.run({
+    viewport: { width: 100, height: 100 },
+    steps: [{ action: 'open' }, { action: 'eval', script: 'return [window.innerWidth, window.innerHeight];' }],
+  });
+  assert.equal(clamped.ok, true, JSON.stringify(clamped).slice(0, 300));
+  assert.deepEqual(clamped.viewport, { width: 640, height: 360, clamped: true });
+  assert.deepEqual(clamped.steps[1].result?.value, [640, 360], `越界后实际生效的应是夹取值：${JSON.stringify(clamped.steps[1].result?.value)}`);
+  await service.sessions.close(clamped.ctx).catch(() => {});
 });

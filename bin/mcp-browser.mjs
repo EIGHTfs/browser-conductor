@@ -111,7 +111,8 @@ async function main() {
     const { serveStdio } = await import('../lib/mcp/server.mjs');
     log(`stdio 就绪（${tools.length} 个工具），等待客户端请求`);
     // stdin 关闭即返回：不留孤儿进程（mcp.spec 有此断言）。
-    await serveStdio({ tools, serverInfo, log });
+    // 传 service：stdio 壳要用它给自己的客户端会话开一个隐式默认 ctx（漏传 ctx 时不再落到别人的上下文）
+    await serveStdio({ tools, serverInfo, log, service });
     await service?.close?.().catch?.(() => {});
     log('stdin 已关闭，退出');
     return;

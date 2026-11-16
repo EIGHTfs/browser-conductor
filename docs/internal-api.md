@@ -59,7 +59,7 @@ export async function createService({ config, log })   // 幂等：重复调用�
   sessions:{ open({ viewport? }), close(ctxId), list(), get(ctxId) },
   tabs:    { list(ctxId), open(ctxId), switch(ctxId, tabId), close(ctxId, tabId), reset(ctxId) },
   page:    { navigate, snapshot, a11y, read, click, type, setValue, selectOption, eval, wait, challenge, input, screenshot, download, setViewport },
-  observe: { append(kind, entry), read(kind, { lines, beforeSeq, ctx, client }), entry(kind, seq), clear(kind, { keep }) },
+  observe: { append(kind, entry), read(kind, { lines, beforeSeq, ctx, client }), entry(kind, seq), step(entry), clear(kind, { keep }) },
   history: { list(ctxId, { limit }) },   // → Array<ops entry>，按 seq 升序；数据来自 ops 按 ctx 过滤，**不另建存储**
   auth:    { exportCookies(ctxId, { path }), importCookies({ path, ctxId, url }) },
   config:  { snapshot() },          // 生效配置的只读快照（见 §2.3），协议层 /state 用它补配置类字段
@@ -73,10 +73,19 @@ export async function createService({ config, log })   // 幂等：重复调用�
 
 | id | 形态 | 生存期 |
 |---|---|---|
-| ctxId | `c1`、`c2`（进程内自增） | 一个隔离 BrowserContext；`close` 后 cookie 一起丢 |
+| ctxId | `c1`、`c2`（**进程内自增标签，不是全局唯一**） | 一个隔离 BrowserContext；`close` 后 cookie 一起丢 |
 | tabId | `t1`、`t2`（ctx 内自增） | 标签页；关掉最后一个自动补空白页（永不出现 0 标签状态） |
 
 省略 ctxId 用「最近活跃上下文」；省略 tabId 用该 ctx 的**活动标签**。解析集中在 service 内，工具层不重复实现。
+
+**⚠️ ctxId 是进程内标签，不是全局唯一** —— 两个独立进程（如两个 stdio 壳）**各自都会从 `c1` 开始自增**，但它们指向**不同的底层 BrowserContext**（隔离性靠 BrowserContext 保证，不靠 id 唯一性）。
+
+由此推出两条实践边界：
+- **不能跨进程比较 ctxId**（`c1` 在两个壳里是两回事）
+- 真正会「串上下文」的只有**同一进程内的多个客户端**——它们共用一份会话表，省略 ctxId 时的「最近活跃」会漂到别人那里
+- 因此 MCP 壳给了每个客户端一个**钉住的隐式默认 ctx**（见 `lib/mcp/client-session.mjs`）：显式 ctx 永远优先；`status(state)` 用 `defaultCtx` 暴露它是哪个；返回值始终回填实际生效的 ctx
+
+若将来需要跨进程比较 id，得把 id 生成搬到共享源（如 `<clientId>:c1`）——代价是老日志里 `c1` 的语义变化，暂不做。
 
 ### 2.2 page 方法（13 个，签名统一 `page.<op>(ctxRef, params)`）
 
@@ -96,6 +105,14 @@ export async function createService({ config, log })   // 幂等：重复调用�
 | `screenshot` | 单帧截图 | 见 §2.3 返回形状 |
 | `setViewport(ctxRef, { width, height })` | 改分辨率并写回共享配置（新上下文沿用） | 夹取宽 320–1920 / 高 240–1200，低于 640×360 兜底；**上下界越界都标 `clamped: true`**；常量集中在 `lib/core/session/viewport.mjs` |
 | `selectOption` | `<select>` 选项选择（`value` / `label`，value 优先） | 匹配不到带 `context.availableOptions`；多选返回数组 |
+| `recoverWedgedPage(ctxRef)` | 页面线程被占死时重建标签页 | 见下方「卡死恢复的两条实现约束」 |
+
+**卡死恢复的两条实现约束（实测换来的）**：
+
+1. **判断与外层等待都必须有 deadline** —— 页面被占死后 `page.context().newCDPSession(page)` 会**无限挂住**，而它发生在「能力层自己掐表」之前，内部 `timeoutMs` 根本收不到。不加外层 deadline，恢复路径本身会被挂死（实测进程挂死 >120s，`recoverWedgedPage` 永远不会被触发）。所以：`pageResponsive` 外层 1.5s、`recoverWedgedPage` 关闭旧标签 3s 上限、`evaluateOp` 整链路 `timeoutMs + 2000` 外层兜底。
+2. **重建后不承诺「标签总数立刻回到 1」** —— 被占死的 renderer 由浏览器自行回收，重建瞬间可能短暂看到两个标签。断言应写「新标签接管为活动页 + 旧标签不再是活动页」，**不要**断言总数；也不要在记账里假装它已关闭（那是自欺）。
+
+**如何造出真死页面**（探针 `scripts/probe-wedged-page.mjs` 实测）：直接在 `Runtime.evaluate` 里跑 `while(true)` **不行**（响应会被该任务挡住，evaluate 永远不返回）；必须**先让 evaluate 返回，再延迟启动死循环**（`setTimeout(() => { while(true){} }, 2000)`，delay ≥ 500ms 让响应先冲刷回来）。
 | `download` | 下载并落盘 | 只能写进配置的下载目录 |
 
 ### 2.3 返回结构（定死，单字段名，不做兼容窄化）
@@ -113,10 +130,23 @@ daemon.status() → {
   startedAt: string | null,      // ISO 时间
   idleMs: number,
   connections: number,           // 代理上的活跃连接数（空闲回收判据）
-  restartCount: number,          // 累计重启次数
-  lastRestartAt: string | null,  // 最近一次重启时间（ISO）
-  lastRestartReason: string | null // 'idle-timeout' | 'crashed' | 'manual' | 'crash-restart#N'
+  restartCount: number,          // 累计重启次数（**落盘累积**，跨进程不归零）
+  lastRestartAt: string | null,  // 最近一次**停止**的时间（不是下次 start）
+  lastRestartReason: string | null // 取值见下方枚举
 }
+
+**`lastRestartReason` 枚举（5 个，定死）**：
+
+| 值 | 含义 |
+|---|---|
+| `idle-timeout` | 空闲回收 |
+| `manual-stop` | 手动停止（含收到 SIGTERM 等信号） |
+| `startup-failed` | 启动失败 |
+| `crash-loop` | 崩溃重启预算耗尽（连续崩溃，不再自动拉起） |
+| `crash-restart#N` | 第 N 次崩溃重启（内核异常退出后自动拉起） |
+
+**落盘**：`<运行根目录>/daemon-restarts.json`，结构 `{ restartCount, lastRestartAt, lastRestartReason }`，权限 0600，写入用「读-改-写 + 临时文件 rename」原子替换；文件缺失/损坏/字段非法 → 从 0 基线返回，**不抛错**。
+为什么不放内存：这三个字段的存在意义就是**跨重启累积**，只存内存等于「重启计数一重启就归零」——实测踩过（3 次重启仍报 0）。
 
 sessions.open({ viewport? }) → { ctx: 'c1' }
 sessions.list()              → [{ ctx: 'c1', tabs: 2, active: 't1' }]

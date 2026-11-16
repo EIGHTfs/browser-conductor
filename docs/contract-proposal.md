@@ -94,11 +94,19 @@ parameters: {
       ]
     },
     onError: { type: 'string', enum: ['stop', 'continue'], default: 'stop' },
+    viewport: { type: 'object', description: '在执行任何 step 之前设一次分辨率（作用于本批次全部 step）', properties: { width: {type:'number'}, height: {type:'number'} } },
     ctx: { type: 'string', description: '各 step 的默认上下文（step 内可覆盖）' }
   },
   required: ['steps']
 }
 ```
+
+**`viewport`（顶层，可选）**：
+- 语义：**在任何 step 之前**设一次（等价于 `status{action:'setViewport'}`），作用于本批次所有 step
+- 无 ctx 时**先挂起**，等第一步 `open` 产出 ctx 后补设 —— 所以「先设分辨率再开页面」一次调用就能做完
+- 返回值的顶层加 `viewport: { width, height, clamped }`；**省略时不出现该键**（向后兼容）
+- **不提供 `set_viewport` 这个 step action** —— viewport 是上下文级动作，不混进 step 白名单
+- 夹取必须复用 `lib/core/session/viewport.mjs` 的同一份具名常量，**不允许在 conductor 里另写一份**
 
 **每个 step 的形状**：`{ action, ...该 action 的参数 }`，`action` 取值见下表；`ctx` / `tab` 可在 step 级覆盖顶层默认值。
 
@@ -181,9 +189,11 @@ parameters: {
   ```
   用途：调用方对比 `startedAt` 或直接看 `restartCount`，就能**当场**判断"刚才页面变空白是不是守护重启了"，不用先存一次再比。
   （实测踩过：页面莫名 about:blank / tab id 不存在 / a11y 返回 0 节点，现象像三个 bug，实则守护刚重启。）
-- `setViewport` 返回：`{ viewport: { width, height }, clamped: boolean }`。语义：
+- `setViewport` 返回：`{ viewport: { width, height }, requested: { width, height }, clamped: boolean, dpr: number, screen: { width, height } }`。语义：
   - **立刻对当前活动页生效**（`page.setViewportSize`），并写入配置 → **新开上下文沿用**改过的值
   - 夹取规则：宽 320–1920、高 240–1200；任一边低于 640×360 的基线时按 640×360 兜底。**上下界越界都置 `clamped: true`**（只要发生了夹取就为 true，不只下界）
+  - **`requested` 是调用方原始请求值**（只有 `clamped` 布尔看不出「被夹了多少」，这一项就是为此存在）
+  - **`dpr` / `screen` 一次求值同时取回**（`devicePixelRatio` + `screen.width|height`），带 3s 外层 deadline：读指标失败给安全默认值，**不能因为读指标失败而让改分辨率失败**
   - 需要 `width` / `height` 两个参数，缺一个报 `BROWSER_TARGET_INVALID`
 - `challenge` 返回：`{ blocked: boolean, kind: 'cloudflare'|'recaptcha'|'hcaptcha'|'turnstile'|'generic'|null, markers: string[] }`。
 
@@ -208,10 +218,16 @@ brief: {
   headings: string[],            // 前 3 条标题文本（取自 a11y 的 role==='heading'）
   textPreview: string,           // 正文前 200 字（按码点截，不走 UTF-16 slice）
   truncated: boolean,            // 上述三项是否有裁剪
+  elements?: [{ ref, kind, label, x, y }],  // 仅 elements:true 时出现
   degraded?: boolean,            // 仅概要取数失败时出现（打开本身仍成功）
   degradedReason?: string        // 降级原因
 }
 ```
+
+**`elements: true`**（新增参数，默认 `false`）：隐含 `brief: true`，并在 `brief` 内追加 `elements: [{ref, kind, label, x, y}]`。
+
+**硬要求：必须复用 `brief` 那一次 `snapshot` 的结果，不得额外再抓一次** —— 这个参数的全部收益就是「省一次往返」，多抓一次等于白做（断言用假能力层计数 `snapshot` 调用次数验证）。
+省略 `elements` 时返回值**不含该键**（`brief` 字段集保持 `headings/interactiveCount/textPreview/truncated`）。
 - 省略 `brief` 或传 `false` 时，返回值必须与旧版**逐字节一致**（含键集合）。
 - 概要内容**不得包含本机绝对路径**（用 `<path>` 占位）。
 - 概要取数失败**不影响** `open` 本身：页面已经开好了，只是概要降级。
@@ -265,9 +281,15 @@ properties: {
 properties: {
   maxNodes: { type: 'number', default: 500 },
   includeHidden: { type: 'boolean', default: false },
+  format: { type: 'string', enum: ['json', 'line'], default: 'json' },
   ctx: { type: 'string' }, tab: { type: 'string' }
 }
 ```
+
+- `format: 'json'`（默认）→ `{ count, nodes: [{ref, role, name, value, states, depth, x, y}], truncated }`
+- `format: 'line'` → `{ count, lines: string[], truncated }`，每行 `[ref] role: name (x,y)`，有 states 时追加 ` [s1,s2]`
+
+**两种格式并存，JSON 不能删**：`value` / `states` / `depth` 是这套实现的强项（能看出表单当前值、展开/勾选/禁用状态、层级），行式只是「元素很多时先扫一遍」的省 token 视图。省略 `format` 与 `format:'json'` 必须逐字节一致。
 
 返回：`{ ok, count, nodes: [{ ref, role, name, value, states, depth, x, y }], truncated }`。
 
@@ -455,6 +477,31 @@ properties: {
 - `click` → `{ by, x, y, target }`——坐标不能丢
 - `navigate` → `{ action, url }`
 - `evaluate` → `{ scriptLength, valuePrefix }`
+
+### conductor 步骤条目（`action: 'conductor'`）
+
+多步编排的每一步**只记一条**（不允许工具层与能力层各记一条）：
+
+```js
+{
+  seq, at,                 // 与普通条目同义
+  action: 'conductor',     // 固定值
+  step: string,            // **调用方的动作名**（如 'eval'，不是能力层方法名 'evaluate'）
+  index: number,           // 第几步（0-based）
+  ms, ok, client, ctx, tab,
+  input?: object,
+  result?: object | string, // 走该动作的 SUMMARIES 摘要
+  error?: string,
+  omitted?: boolean        // 见下方「超长字段兜底」
+}
+```
+
+**为什么必须只有一个写点**：实测踩过——工具层与能力层各写一条，导致①账本条目翻倍 ②工具层那条缺 `at`/`client`（按时间排序会浮到首尾、按 client 过滤会漏掉）③`result` 原样存，screenshot 的 base64 直接进账本（21 万字符，`observe{action:'entry'}` 读一次就吃爆上下文）。
+
+**超长字段兜底（定死）**：任何单字段超过 **4096 字符** → **整体替换**为 `"<omitted len=N>"` 并在条目上置 `omitted: true`。
+不做半截截断——半截内容会被误读成完整值（与 `truncated`/`fullLength` 的语义不同：那两个用于列表读取，这个是落账保护）。
+
+**`history.list` 必须透传** `client` / `step` / `omitted`（实测踩过：只映射固定字段，导致 `client` 与 `step` 被丢掉，按 client 过滤取不到 conductor 条目）。
 
 **守护生命周期事件**（同一账本，`action: 'daemon'`）：
 ```js

@@ -121,6 +121,24 @@ const lanAddresses = Object.values(os.networkInterfaces())
   .filter((item) => item && item.family === 'IPv4' && !item.internal)
   .map((item) => item.address);
 
+/**
+ * 并行跑多个 L3 spec 时的自保：几套 chrome 抢内存可能把守护带崩，
+ * 表现为 BROWSER_DAEMON_DOWN / connectOverCDP ECONNREFUSED。这类**传输层**错误重跑一次整个场景，
+ * **断言失败一律照抛**（不吃真 bug）。
+ */
+const TRANSPORT_ERROR = /BROWSER_DAEMON_DOWN|browser has been closed|Target page, context or browser|无法从守护进程获取 CDP 端点|connectOverCDP|ECONNREFUSED/i;
+
+async function retryOnTransport(work, attempts = 2) {
+  try {
+    return await work();
+  } catch (error) {
+    if (attempts > 1 && TRANSPORT_ERROR.test(`${error?.code ?? ''} ${error?.message ?? ''}`)) {
+      return retryOnTransport(work, attempts - 1);
+    }
+    throw error;
+  }
+}
+
 // ── L3（真浏览器）用的小工具：只有 cookie 隔离那条需要 ──
 
 /** 本机有没有可用内核：没有就直接 skip，不必等守护的 25s 启动超时。 */
@@ -323,8 +341,10 @@ test('POST /api/v1/contexts 返回新 ctx id，且 state 里能查到它', async
   });
 });
 
-test('DELETE /api/v1/contexts/{ctx} 关闭上下文后，该 ctx 的 cookie 不再可见（新上下文隔离）', async (t) => {
+test('DELETE /api/v1/contexts/{ctx} 关闭上下文后，该 ctx 的 cookie 不再可见（新上下文隔离）', { timeout: 180_000 }, async (t) => {
   if (!(await detectKernelOrSkip(t))) return;
+  // 整段（含 harness 启动）都放进重试：并行跑 L3 时守护可能刚崩，重试要连 harness 一起重建
+  return retryOnTransport(async () => {
   const harness = await startL3Harness(t);
   if (!harness) return;
   const origin = await startLocalOrigin();
@@ -361,6 +381,7 @@ test('DELETE /api/v1/contexts/{ctx} 关闭上下文后，该 ctx 的 cookie 不�
     await origin.close();
     await harness.close();
   }
+  });
 });
 
 test('不存在的 ctx id 返回 404（不是 500）', async () => {

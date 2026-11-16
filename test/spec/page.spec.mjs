@@ -262,7 +262,50 @@ test('page.evaluate 超时被中断且不抛未捕获异常（原 execute 超时
   });
 });
 
-test.todo('页面线程被占死时自动重建标签页 —— 无法稳定复现真死页面：同步死循环会被 CDP 的 Runtime.evaluate timeout 救活（页面仍响应），触发不到 recoverWedgedPage 的重建分支；需要更强的死法才能验，本阶段不假装通过');
+test('页面线程被占死时自动重建标签页', { ...needsBrowser, timeout: 120_000 }, async () => {
+  // 造"真死"页面的关键（探针 scripts/probe-wedged-page.mjs 实测得出）：
+  //   直接在 Runtime.evaluate 里跑 while(true) 不行 —— 响应会被这个任务挡住，evaluate 永远不返回；
+  //   必须**先让 evaluate 返回，再延迟启动死循环**（delay ≥ 500ms，让响应先冲刷回来）。
+  // 死循环占住渲染主线程后，后续 evaluate 会因为外层 deadline 超时 → 走 recoverWedgedPage 重建。
+  await withPage(async ({ ctx, service, origin }) => {
+    const tabsBefore = await service.tabs.list(ctx);
+    const beforeTab = tabsBefore.find((item) => item.active)?.tab;
+    assert.ok(beforeTab, '应有活动标签');
+
+    const armed = await page(ctx).evaluate({ ctx }, {
+      // delay 给足 2000ms：负载高时响应冲刷会慢，"响应还没回来死循环就开始了"是最容易翻车的点
+      script: 'setTimeout(() => { while (true) {} }, 2000); return "armed";',
+      timeoutMs: 8_000,
+    });
+    assert.equal(armed.value, 'armed', '注入必须立即返回（否则就是"响应被死循环挡住"的老问题）');
+
+    // 等死循环真的把渲染主线程占住（delay 2000ms + 余量）
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+
+    await assert.rejects(
+      () => page(ctx).evaluate({ ctx }, { script: 'return 1;', timeoutMs: 1_200 }),
+      (error) => {
+        assert.equal(error.code, 'BROWSER_PAGE_WEDGED', `应走卡死恢复分支并报 PAGE_WEDGED，实际 ${error.code}: ${error.message}`);
+        return true;
+      },
+    );
+
+    // 断言"重建"的可判部分：新标签接管为活动页，被占死的那个不再活动。
+    // 注意：被占死的 renderer 关闭可能滞后（chrome 要先把卡死的进程收掉），
+    // 所以这里不断言"标签总数立刻回到 1"——那取决于浏览器清理时机，不是重建逻辑本身。
+    const tabsAfter = await service.tabs.list(ctx);
+    const activeAfter = tabsAfter.find((item) => item.active)?.tab;
+    assert.ok(activeAfter, '重建后应有活动标签');
+    assert.notEqual(activeAfter, beforeTab, '必须由新标签接管，不能继续用被占死的那个');
+    const wedged = tabsAfter.find((item) => item.tab === beforeTab);
+    assert.ok(!wedged || wedged.active !== true, `被占死的标签不该还是活动页：${JSON.stringify(wedged)}`);
+
+    const usable = await page(ctx).evaluate({ ctx }, { script: 'return 6 * 7;', timeoutMs: 8_000 });
+    assert.equal(usable.value, 42, '重建后的标签必须可用');
+    const restored = await page(ctx).evaluate({ ctx }, { script: 'return location.href;', timeoutMs: 8_000 });
+    assert.ok(String(restored.value).startsWith(origin), `重建后应回到原地址，实际 ${restored.value}`);
+  });
+});
 
 test('卡死恢复后同一会话仍可用', { ...needsBrowser, timeout: 60_000 }, async () => {
   // 有界版本：用「主线程被占住 3s + 400ms 超时」制造一次真超时中断（不排长任务，避免把整套测试拖死），
@@ -1200,6 +1243,33 @@ test('改分辨率立刻作用到已打开的页面', needsBrowser, async () => 
     assert.equal(changed.clamped, false);
     const inner = await page(ctx).evaluate({ ctx }, { script: 'return [window.innerWidth, window.innerHeight];' });
     assert.deepEqual(inner.value, [900, 700], `已打开页面应立即生效，实际 ${JSON.stringify(inner.value)}`);
+  });
+});
+
+test('setViewport 返回 requested/dpr/screen（看得出被夹了多少、是否真生效）', needsBrowser, async () => {
+  const tools = await buildToolTable(harness.service);
+  const statusTool = tools.find((tool) => tool.name === 'status');
+  await withPage(async ({ ctx }) => {
+    const normal = await statusTool.run({ action: 'setViewport', width: 1280, height: 720, ctx });
+    assert.equal(normal.ok, true, JSON.stringify(normal));
+    assert.equal(normal.clamped, false);
+    assert.deepEqual(normal.requested, { width: 1280, height: 720 }, `requested 应是原始请求：${JSON.stringify(normal.requested)}`);
+    assert.deepEqual(normal.viewport, { width: 1280, height: 720 });
+    assert.equal(typeof normal.dpr, 'number');
+    assert.ok(normal.dpr > 0, `dpr 应是正数：${normal.dpr}`);
+    assert.ok(normal.screen && normal.screen.width > 0, `screen 应带尺寸：${JSON.stringify(normal.screen)}`);
+
+    // 越界：requested 保留原值，viewport 是夹取结果
+    const small = await statusTool.run({ action: 'setViewport', width: 100, height: 100, ctx });
+    assert.equal(small.clamped, true);
+    assert.deepEqual(small.requested, { width: 100, height: 100 }, `requested 必须保留原始请求：${JSON.stringify(small.requested)}`);
+    assert.deepEqual(small.viewport, { width: 640, height: 360 });
+
+    // 真生效：页面内复核
+    await statusTool.run({ action: 'setViewport', width: 1024, height: 768, ctx });
+    const inner = await page(ctx).evaluate({ ctx }, { script: 'return [window.innerWidth, window.innerHeight, window.devicePixelRatio];' });
+    assert.deepEqual(inner.value.slice(0, 2), [1024, 768], `页面内尺寸应与 viewport 一致：${JSON.stringify(inner.value)}`);
+    assert.equal(inner.value[2], normal.dpr, '两次读到的 dpr 应一致');
   });
 });
 

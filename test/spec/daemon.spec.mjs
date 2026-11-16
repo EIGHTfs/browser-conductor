@@ -1208,3 +1208,114 @@ test('CDP WebSocket 空闲 11s 后仍可用（F20，真正长连接路径）', {
     }
   });
 });
+
+// ── restartCount 必须跨重启累积（落盘，不是进程内存） ──────────────────────
+
+/** 起一个假内核实例并返回它的 root/pid 读取器；用完由调用方清理。 */
+async function bootForRestartCount(label) {
+  const kernel = makeFakeKernel();
+  const root = newRoot(label);
+  const base = nextPortBase();
+  const started = await runCli(['start', `--root=${root}`, '--port=0', `--internal-port-base=${base}`, '--idle-ms=120000', `--kernel=${kernel.file}`, '--start-timeout=20000']);
+  return { kernel, root, base, started };
+}
+
+/** 读服务状态（status 是 JSON 输出）。 */
+async function readStatus(root) {
+  const result = await runCli(['status', `--root=${root}`]);
+  return result.json ?? {};
+}
+
+/** 杀掉当前内核并等到守护重启完成（restartCount 变大）。 */
+async function killKernelAndWait(root, expectedAtLeast) {
+  const stateFile = join(root, 'service.json');
+  const before = JSON.parse(readFileSync(stateFile, 'utf8'));
+  process.kill(before.browserPid, 'SIGKILL');
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
+    await sleep(300);
+    const status = await readStatus(root);
+    if (status.restartCount >= expectedAtLeast && status.browserPid && status.browserPid !== before.browserPid) return status;
+  }
+  return null;
+}
+
+test('restartCount 首次为 0，杀一次内核后为 1（且带时间与原因）', async () => {
+  const { kernel, root, started } = await bootForRestartCount('restarts-first');
+  try {
+    assert.equal(started.code, 0, `启动失败：${started.text.slice(0, 200)}`);
+    const fresh = await readStatus(root);
+    assert.equal(fresh.restartCount, 0, `首次应为 0，实际 ${fresh.restartCount}`);
+
+    const after = await killKernelAndWait(root, 1);
+    assert.ok(after, '内核被杀后应在 60s 内重启');
+    assert.equal(after.restartCount, 1, `重启一次后应为 1，实际 ${after.restartCount}`);
+    assert.ok(Number.isFinite(Date.parse(after.lastRestartAt)), `lastRestartAt 应可解析，实际 ${after.lastRestartAt}`);
+    assert.match(String(after.lastRestartReason), /^(crash-restart#\d+|idle-timeout)$/, `原因取值不对：${after.lastRestartReason}`);
+  } finally {
+    await runCli(['stop', `--root=${root}`]).catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+    rmSync(kernel.dir, { recursive: true, force: true });
+  }
+});
+
+test('restartCount 跨重启累积：杀两次内核 = 2（不是每次从 1 开始）', async () => {
+  const { kernel, root, started } = await bootForRestartCount('restarts-twice');
+  try {
+    assert.equal(started.code, 0, `启动失败：${started.text.slice(0, 200)}`);
+    const first = await killKernelAndWait(root, 1);
+    assert.ok(first, '第一次重启没发生');
+    const second = await killKernelAndWait(root, 2);
+    assert.ok(second, '第二次重启没发生');
+    assert.equal(second.restartCount, 2, `杀两次内核必须得到 2（累积），实际 ${second.restartCount}`);
+  } finally {
+    await runCli(['stop', `--root=${root}`]).catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+    rmSync(kernel.dir, { recursive: true, force: true });
+  }
+});
+
+test('进程级重启（stop 再 start）后 restartCount 不回零', async () => {
+  const kernel = makeFakeKernel();
+  const root = newRoot('restarts-process');
+  const base = nextPortBase();
+  try {
+    const started = await runCli(['start', `--root=${root}`, '--port=0', `--internal-port-base=${base}`, '--idle-ms=120000', `--kernel=${kernel.file}`, '--start-timeout=20000']);
+    assert.equal(started.code, 0, `首次启动失败：${started.text.slice(0, 200)}`);
+    const afterCrash = await killKernelAndWait(root, 1);
+    assert.ok(afterCrash, '内核重启没发生');
+    const beforeStop = afterCrash.restartCount;
+    assert.ok(beforeStop >= 1);
+
+    const stopped = await runCli(['stop', `--root=${root}`]);
+    assert.equal(stopped.code, 0, 'stop 应成功');
+
+    const restarted = await runCli(['start', `--root=${root}`, '--port=0', `--internal-port-base=${base + 40}`, '--idle-ms=120000', `--kernel=${kernel.file}`, '--start-timeout=20000']);
+    assert.equal(restarted.code, 0, `重新拉起失败：${restarted.text.slice(0, 200)}`);
+    const status = await readStatus(root);
+    assert.ok(status.restartCount >= beforeStop, `进程级重启后计数不能回零：重启前 ${beforeStop}，重启后 ${status.restartCount}`);
+    assert.ok(status.restartCount >= 1);
+  } finally {
+    await runCli(['stop', `--root=${root}`]).catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+    rmSync(kernel.dir, { recursive: true, force: true });
+  }
+});
+
+test('计数文件损坏时守护仍能启动，restartCount 从 0 开始', async () => {
+  const { kernel, root } = await bootForRestartCount('restarts-corrupt');
+  const base = nextPortBase();
+  try {
+    await runCli(['stop', `--root=${root}`]);
+    // 故意写坏落盘文件
+    writeFileSync(join(root, 'daemon-restarts.json'), '{ this is not json', { mode: 0o600 });
+    const started = await runCli(['start', `--root=${root}`, '--port=0', `--internal-port-base=${base}`, '--idle-ms=120000', `--kernel=${kernel.file}`, '--start-timeout=20000']);
+    assert.equal(started.code, 0, `损坏文件不该挡住启动：${started.text.slice(0, 200)}`);
+    const status = await readStatus(root);
+    assert.equal(status.restartCount, 0, `损坏文件应从 0 开始，实际 ${status.restartCount}`);
+  } finally {
+    await runCli(['stop', `--root=${root}`]).catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+    rmSync(kernel.dir, { recursive: true, force: true });
+  }
+});

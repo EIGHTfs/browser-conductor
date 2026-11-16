@@ -100,3 +100,56 @@ conductor 的记账曾有**三个写点**：工具层 append（缺 `at`/`client`
 写验收断言时想当然认为 `c1/c2` 全局唯一，实际是**进程内自增标签**——两个 stdio 壳都会拿到 `c1`（但指向不同 BrowserContext）。
 
 如果我按错误的断言验收，成员要么通不过、要么造一个假的唯一 id。**判据**：写跨进程断言前，先确认该 id 的生成位置；看到「进程内」字样就不能跨进程比较。
+
+### 8. bundle patch 的 `id` 撞上 profile 用户层 → 装了但从未加载
+
+**现象**：插件装好了、文件齐全、能 `import`、`apply()` 手动调用也正常注册 7 个工具，但**宿主日志里完全没有注册行**，工具面里也没有那些工具。
+
+**根因**：`cordis.patch.yml` 的 `- insert:` 行 `id`，与 profile 用户层已有的一行撞了：
+
+```yaml
+# profile 用户层（把本包接到 MCP 客户端）
+- insert:
+    - id: browser-conductor
+      name: '@deepseek-ai/dsh-mcp-client'
+
+# 我们包内的 bundle patch（同一 id）
+- insert:
+    - id: browser-conductor     # ← 撞名，这条被顶掉
+      name: browser-conductor/dsh
+```
+
+同一个 `id` 只能有一行，后插的被忽略 ⇒ **DSH 壳从未挂载**。
+
+**判据**：**bundle 的 `id` 必须与用户层任何 `id` 都不同**（我们是 `browser-conductor-dsh`）。这也是 `dsh-bundle-patch-must-insert` 那节「bundle 用 insert 后，用户层禁止再 insert 同一 id」的反向陷阱——两边都 insert 同 id 同样会挂。
+
+**断言钉住**：`dsh.spec` 里断言 patch 的 `id` 必须是 `browser-conductor-dsh`，禁止裸 `browser-conductor`。
+
+### 9. 同一个目录有两种绝对拼写 → 相对软链在不同拼写下解析到不同位置
+
+**现象**：`readlink -f node_modules/xxx` 报"目标不存在"，判定为**断链**；换个路径拼写测，同一条链又解析正常。
+
+**根因**：这一份数据目录有两个绝对路径指向同一个 inode：
+
+```
+规范拼写（宿主用）：/volume1/@appdata/DeepSeekHarness-NAS/0.2.2-rc.1/.dsh/profiles/web
+别名拼写（人工习惯）：/volume1/VirtualDSM/DeepSeekHarness/.dsh/profiles/web
+```
+
+一条**相对**软链（`../../../../../../../VirtualDSM/...`）从规范拼写出发能正确解析，从别名拼写出发就落到 `/VirtualSDM/...`（少一层 `/volume1`，不存在）。
+
+**判据**：
+- 判断软链是否有效，必须用**宿主实际使用的那个拼写**（`@appdata`）去测，不能用别名
+- 或者干脆用**绝对路径**软链，两种拼写都能解析（代价是换目录结构就失效）
+- 报告「断链」前，先 `readlink -f` 两个拼写各测一次
+
+### 10. 改了工作区却忘了同步「安装副本」→ 主实例跑的还是旧配置
+
+**现象**：工作区的 `cordis.patch.yml` 已改成新的 `id`，但主实例行为没变。
+
+**根因**：主实例读的是 `local-plugins/<pkg>/` 里的**副本**，不是工作区。改工作区只影响「从工作区直接跑」的路径（如 stdio 模式下的 `bin/mcp-browser.mjs`）。
+
+**判据**：凡是「配置类文件」（patch / manifest / 声明的入口），改完要问一句「**主实例读的是哪一份**」，然后 `diff` 两份确认一致：
+```bash
+diff <工作区>/cordis.patch.yml <profile>/local-plugins/<pkg>/cordis.patch.yml
+```

@@ -1,7 +1,7 @@
 /**
  * 规格：守护进程与回环代理
  *
- * 全部来自参考实现的 verify-daemon.mjs（共 35 条断言）。
+ * 由历史验收断言集（35 条）转换而来。
  * 实现到哪条就把那条改成真断言——已转成真断言的条目见各 test 上方的「来源」注记，
  * 还没实现的保持 test.todo（不能让测试变绿而删/放宽断言）。
  *
@@ -139,7 +139,7 @@ async function openAt(service, origin, path) {
 }
 
 test('两个隔离上下文（不同 browserContextId）', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-daemon.mjs:L266 —— 隔离的根据是不同 browserContextId，不是"看起来像两个窗口"
+  // 来源: 归档L266 —— 隔离的根据是不同 browserContextId，不是"看起来像两个窗口"
   await withRealService(async ({ service, origin }) => {
     const ctxA = await openAt(service, origin, '/a');
     const ctxB = await openAt(service, origin, '/b');
@@ -170,7 +170,7 @@ test('两个隔离上下文（不同 browserContextId）', { skip: L3_SKIP || un
 });
 
 test('上下文 A 能写 cookie', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-daemon.mjs:L269
+  // 来源: 归档L269
   await withRealService(async ({ service, origin }) => {
     const ctxA = await openAt(service, origin, '/a');
     const written = await service.page.evaluate({ ctx: ctxA }, {
@@ -184,7 +184,7 @@ test('上下文 A 能写 cookie', { skip: L3_SKIP || undefined }, async () => {
 });
 
 test('上下文 B 看不到 A 的 cookie（隔离生效）', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-daemon.mjs:L270 —— 同一 origin 下 A 写的 cookie，B 必须读不到
+  // 来源: 归档L270 —— 同一 origin 下 A 写的 cookie，B 必须读不到
   await withRealService(async ({ service, origin }) => {
     const ctxA = await openAt(service, origin, '/a');
     const ctxB = await openAt(service, origin, '/b');
@@ -199,7 +199,7 @@ test('上下文 B 看不到 A 的 cookie（隔离生效）', { skip: L3_SKIP || 
 });
 
 test('隔离上下文测试', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-daemon.mjs:L275 —— 总体验证：cookie + localStorage 都隔离，且关掉一个不影响另一个
+  // 来源: 归档L275 —— 总体验证：cookie + localStorage 都隔离，且关掉一个不影响另一个
   await withRealService(async ({ service, origin }) => {
     const ctxA = await openAt(service, origin, '/a');
     const ctxB = await openAt(service, origin, '/b');
@@ -471,7 +471,7 @@ async function bootIsolated({ idleMs = 600_000, extraArgs = [], label = 'daemon'
 // ── 1. 启动与状态文件 ────────────────────────────────────────────────────────
 
 test('守护进程启动', async () => {
-  // 来源: verify-daemon.mjs:L188 —— 就绪行必须给出公开端口与内部端口
+  // 来源: 归档L188 —— 就绪行必须给出公开端口与内部端口
   const instance = await bootIsolated();
   try {
     assert.ok(instance.ready, `未就绪；stderr=${instance.stderr.slice(0, 300)}`);
@@ -484,7 +484,7 @@ test('守护进程启动', async () => {
 });
 
 test('守护进程启动', async () => {
-  // 来源: verify-daemon.mjs:L184 的失败分支：起不来时不能静默成功
+  // 来源: 归档L184 的失败分支：起不来时不能静默成功
   // 这里用「内核不存在」触发，断言进程以非 0 退出且 stdout/stderr 给出原因
   const root = newRoot('no-kernel');
   try {
@@ -498,7 +498,7 @@ test('守护进程启动', async () => {
 });
 
 test('状态文件含 token 且不对外开放', async () => {
-  // 来源: verify-daemon.mjs:L195 —— token 必须有，且状态文件权限 0600
+  // 来源: 归档L195 —— token 必须有，且状态文件权限 0600
   const instance = await bootIsolated();
   try {
     const file = join(instance.root, 'service.json');
@@ -516,7 +516,7 @@ test('状态文件含 token 且不对外开放', async () => {
 // ── 2. 代理的凭据门与白名单 ─────────────────────────────────────────────────
 
 test('无 token 访问公开端口被拒 (401)', async () => {
-  // 来源: verify-daemon.mjs:L197
+  // 来源: 归档L197
   const instance = await bootIsolated();
   try {
     const unauthorized = await probe(instance.ready.port, null);
@@ -529,7 +529,7 @@ test('无 token 访问公开端口被拒 (401)', async () => {
 });
 
 test('白名单外的路径被拒 (403)', async () => {
-  // 来源: verify-daemon.mjs:L199 —— /json/new 这类控制接口必须挡掉
+  // 来源: 归档L199 —— /json/new 这类控制接口必须挡掉
   const instance = await bootIsolated();
   try {
     const forbidden = await probe(instance.ready.port, instance.ready.token, '/json/new?about:blank');
@@ -542,7 +542,7 @@ test('白名单外的路径被拒 (403)', async () => {
 });
 
 test('CDP /json/version', async () => {
-  // 来源: verify-daemon.mjs:L202
+  // 来源: 归档L202
   const instance = await bootIsolated();
   try {
     const version = await probe(instance.ready.port, instance.ready.token);
@@ -556,7 +556,7 @@ test('CDP /json/version', async () => {
 });
 
 test('元数据 ws 地址被改写为走代理并带 token', async () => {
-  // 来源: verify-daemon.mjs:L203 —— 不改写就等于把内部端口告诉调用方，凭据门失效
+  // 来源: 归档L203 —— 不改写就等于把内部端口告诉调用方，凭据门失效
   const instance = await bootIsolated();
   try {
     const version = await probe(instance.ready.port, instance.ready.token);
@@ -571,7 +571,7 @@ test('元数据 ws 地址被改写为走代理并带 token', async () => {
 });
 
 test('首个请求正常 200（同一条连接复用前的基线）', async () => {
-  // 来源: verify-daemon.mjs:L230
+  // 来源: 归档L230
   const instance = await bootIsolated();
   try {
     const socket = net.createConnection({ host: '127.0.0.1', port: instance.ready.port });
@@ -591,7 +591,7 @@ test('首个请求正常 200（同一条连接复用前的基线）', async () =
 });
 
 test('代理在响应后主动收掉非升级连接（不悬挂、不占连接计数）', async () => {
-  // 来源: verify-daemon.mjs:L237 —— 非升级连接必须 close，否则第二条请求就是免检裸管道
+  // 来源: 归档L237 —— 非升级连接必须 close，否则第二条请求就是免检裸管道
   const instance = await bootIsolated();
   try {
     const socket = net.createConnection({ host: '127.0.0.1', port: instance.ready.port });
@@ -624,7 +624,7 @@ test('代理在响应后主动收掉非升级连接（不悬挂、不占连接�
 // ── 3. 生命周期：空闲退出、崩溃重启 ─────────────────────────────────────────
 
 test('空闲后自动退出', async () => {
-  // 来源: verify-daemon.mjs:L298 —— 只绑回环 + 连接数为 0 才计时，故这里不建任何连接
+  // 来源: 归档L298 —— 只绑回环 + 连接数为 0 才计时，故这里不建任何连接
   const instance = await bootIsolated({ idleMs: 1500, label: 'idle' });
   try {
     assert.ok(instance.ready, '实例必须先就绪');
@@ -637,7 +637,7 @@ test('空闲后自动退出', async () => {
 });
 
 test('退出后清理状态文件', async () => {
-  // 来源: verify-daemon.mjs:L299
+  // 来源: 归档L299
   const instance = await bootIsolated({ idleMs: 1500, label: 'idle-clean' });
   try {
     const file = join(instance.root, 'service.json');
@@ -651,7 +651,7 @@ test('退出后清理状态文件', async () => {
 });
 
 test('退出后端口释放', async () => {
-  // 来源: verify-daemon.mjs:L300
+  // 来源: 归档L300
   const instance = await bootIsolated({ idleMs: 1500, label: 'idle-port' });
   try {
     const port = instance.ready.port;
@@ -665,7 +665,7 @@ test('退出后端口释放', async () => {
 });
 
 test('浏览器被杀后自动重启', async () => {
-  // 来源: verify-daemon.mjs:L292 —— 杀内核后守护进程要换新内核并更新状态文件
+  // 来源: 归档L292 —— 杀内核后守护进程要换新内核并更新状态文件
   const instance = await bootIsolated({ label: 'crash' });
   try {
     const file = join(instance.root, 'service.json');
@@ -690,7 +690,7 @@ test('浏览器被杀后自动重启', async () => {
 });
 
 test('重启后代理仍可用（自动改指向）', async () => {
-  // 来源: verify-daemon.mjs:L293 —— 新内核换内部端口，代理必须跟着改指向
+  // 来源: 归档L293 —— 新内核换内部端口，代理必须跟着改指向
   const instance = await bootIsolated({ label: 'crash-proxy' });
   try {
     const file = join(instance.root, 'service.json');
@@ -719,14 +719,14 @@ test('重启后代理仍可用（自动改指向）', async () => {
 // ── 4. CLI 防御性行为（参数校验 / 启动失败不留孤儿） ────────────────────────
 
 test('越界 --port 被配置校验拒绝 (exit 2)', async () => {
-  // 来源: verify-daemon.mjs:L329
+  // 来源: 归档L329
   const result = await runCli(['status', '--port=99999']);
   assert.equal(result.code, 2, `应 exit 2，实际 ${result.code}`);
   assert.match(result.text, /无效的 port/, '文案应指出是哪个配置项不合法');
 });
 
 test('--internal-port-base 覆盖默认 9300', async () => {
-  // 来源: verify-daemon.mjs:L344 —— 这个参数曾在旧实现里被静默忽略
+  // 来源: 归档L344 —— 这个参数曾在旧实现里被静默忽略
   const kernel = makeFakeKernel();
   const root = newRoot('intbase');
   const base = 19700;
@@ -743,7 +743,7 @@ test('--internal-port-base 覆盖默认 9300', async () => {
 });
 
 test('--lines=0 被拒 (exit 2)', async () => {
-  // 来源: verify-daemon.mjs:L348
+  // 来源: 归档L348
   const root = newRoot('logs');
   try {
     const result = await runCli(['logs', `--root=${root}`, '--lines=0']);
@@ -755,7 +755,7 @@ test('--lines=0 被拒 (exit 2)', async () => {
 });
 
 test('内核不存在时启动失败且不留状态文件', async () => {
-  // 来源: verify-daemon.mjs:L353
+  // 来源: 归档L353
   const root = newRoot('missing');
   try {
     const result = await runCli(['run', `--root=${root}`, '--port=0', '--kernel=/nonexistent/chrome', '--idle-ms=3000']);
@@ -768,7 +768,7 @@ test('内核不存在时启动失败且不留状态文件', async () => {
 });
 
 test('内核不可执行时启动失败且不留状态文件', async () => {
-  // 来源: verify-daemon.mjs:L364 —— 可执行位校验必须在 spawn 之前做
+  // 来源: 归档L364 —— 可执行位校验必须在 spawn 之前做
   const kernel = makeFakeKernel();
   const root = newRoot('notexec');
   try {
@@ -784,7 +784,7 @@ test('内核不可执行时启动失败且不留状态文件', async () => {
 });
 
 test('内核未就绪时启动失败（不静默成功）', async () => {
-  // 来源: verify-daemon.mjs:L378 —— 内起来了但 CDP 永不就绪，必须报失败
+  // 来源: 归档L378 —— 内起来了但 CDP 永不就绪，必须报失败
   const kernel = makeFakeKernel();
   const root = newRoot('stuck');
   // 换成「起得来但永远不监听 CDP」的内核
@@ -806,7 +806,7 @@ test('内核未就绪时启动失败（不静默成功）', async () => {
 });
 
 test('启动失败后不留孤儿内核', async () => {
-  // 来源: verify-daemon.mjs:L379
+  // 来源: 归档L379
   const kernel = makeFakeKernel();
   const root = newRoot('orphan');
   const stuckKernel = join(kernel.dir, 'stuck-kernel.cjs');
@@ -834,7 +834,7 @@ test('启动失败后不留孤儿内核', async () => {
 });
 
 test('启动失败后不留状态文件', async () => {
-  // 来源: verify-daemon.mjs:L380
+  // 来源: 归档L380
   const kernel = makeFakeKernel();
   const root = newRoot('nofile');
   const stuckKernel = join(kernel.dir, 'stuck-kernel.cjs');
@@ -852,7 +852,7 @@ test('启动失败后不留状态文件', async () => {
 // ── 5. stop 身份校验与 restart ──────────────────────────────────────────────
 
 test('stop 身份校验：拒绝杀不匹配的进程', async () => {
-  // 来源: verify-daemon.mjs:L396 —— pid 会被复用，命令对不上就不许动手
+  // 来源: 归档L396 —— pid 会被复用，命令对不上就不许动手
   const root = newRoot('stop-guard');
   const dummy = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
   try {
@@ -883,7 +883,7 @@ test('stop 身份校验：拒绝杀不匹配的进程', async () => {
 });
 
 test('stop --force 可强制清理', async () => {
-  // 来源: verify-daemon.mjs:L398
+  // 来源: 归档L398
   const root = newRoot('stop-force');
   const dummy = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
   try {
@@ -907,7 +907,7 @@ test('stop --force 可强制清理', async () => {
 });
 
 test('restart 前置：隔离实例可启动', async () => {
-  // 来源: verify-daemon.mjs:L413
+  // 来源: 归档L413
   const kernel = makeFakeKernel();
   const root = newRoot('restart-pre');
   try {
@@ -924,7 +924,7 @@ test('restart 前置：隔离实例可启动', async () => {
 });
 
 test('restart 真的停旧起新（F23）', async () => {
-  // 来源: verify-daemon.mjs:L423 —— 曾出现「只停不起」：停掉后直接退出
+  // 来源: 归档L423 —— 曾出现「只停不起」：停掉后直接退出
   const kernel = makeFakeKernel();
   const root = newRoot('restart');
   try {
@@ -950,7 +950,7 @@ test('restart 真的停旧起新（F23）', async () => {
 
 // ── 以下条目需要真浏览器或更长的观察窗口，保持 todo ─────────────────────────
 
-test.todo('stop 身份校验（仅 linux 有 /proc）');   // 来源: verify-daemon.mjs:L405 —— 非 linux 分支，本机是 linux
+test.todo('stop 身份校验（仅 linux 有 /proc）');   // 来源: 归档L405 —— 非 linux 分支，本机是 linux
 
 test('并发 open 各自拿到独立上下文（不串号）', { skip: L3_SKIP || undefined }, async () => {
   // 并发 4 个 open：曾经因为 id 在 await 之后才取，四个调用全返回同一个 ctx（[c4,c4,c4,c4]）
@@ -1165,12 +1165,12 @@ test('ops 条目结构化：setValue 不丢值、click 记坐标、tab 不为 nu
 });
 
 
-// 「页面真实渲染」原本是这里的一条 todo（来源 verify-daemon.mjs:L272），
+// 「页面真实渲染」原本是这里的一条 todo（来源 归档L272），
 // 但它测的是页面渲染本身 —— 已由 page.spec 的 L3 用例覆盖（snapshot/read 在真页面上断言元素与正文）。
 // 保留位置说明而不保留 todo，避免 daemon 层的待办数字虚高、也避免同一件事两处断言。
 
 test('CDP WebSocket 空闲 11s 后仍可用（F20，真正长连接路径）', { skip: L3_SKIP || undefined, timeout: 120_000 }, async () => {
-  // 来源: verify-daemon.mjs:L252 —— 代理只解析首个请求头，若把连接当成"用完就收"，
+  // 来源: 归档L252 —— 代理只解析首个请求头，若把连接当成"用完就收"，
   // 空闲 11s 后再发命令就会断：这条验证「长连接真的算进连接计数、不被空闲回收误杀」。
   await withRealService(async ({ service }) => {
     const status = await service.daemon.status();

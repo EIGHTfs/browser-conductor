@@ -1,14 +1,14 @@
 /**
  * 规格：观测（ops / console / network 三条 JSONL 流）——**只覆盖能力层观测面**
  *
- * 来源：参考实现的 verify-data.mjs（注释里的 `来源: verify-data.mjs:Lxxx` 保留作溯源）。
+ * 来源：归档的历史断言清单（见 docs/archive/ 的观测规格归档；本文件的 `来源: 归档Lxxx` 指向它的行号）。
  * 判定标准照抄原断言的语义，不放宽——这些是历史缺陷换来的。
  *
  * 分层：观测是纯文件操作，**全部 L1**（不需要浏览器、不需要内核）。
  *
  * 范围说明（哪些规格不在这里）：
  *  - 旧 DSH 插件面板 / 实时画面 / 分辨率 / 面板路由 / dispose → 面板属**外置 UI**，已后置，
- *    不在能力包里；相关 34 条原样归档到 `.trash/`（文件名见 `*-legacy-observe-spec-from-verify-data.md`）。
+ *    不在能力包里；相关 34 条原样归档（见 docs/archive/ 的观测规格归档）。
  *  - 旧 CLI 子命令（`--url` / `--export` / `har --out`）→ 登录态改走 `service.auth`，这些命令不存在，归档。
  *  - 日志读取/清理的 **HTTP 面**（`GET /api/v1/logs`、`?lines=1`、`405`）→ 已由 `test/spec/http.spec.mjs`
  *    覆盖（impl-surface 域），不再在这里重复断言。
@@ -52,7 +52,7 @@ const readAll = (kind, root, lines = 100) => readEntries(kind, { root, lines });
 // ── ops 流：写入什么、读回什么 ────────────────────────────────────────────
 
 test('ops.jsonl 记下了 navigate 与 execute', () => {
-  // 来源: verify-data.mjs:L163
+  // 来源: 归档L163
   return withRoot('ops-basic', (root) => {
     appendMany('ops', [
       { at: 1, action: 'navigate', ok: true, url: 'https://example.test/a' },
@@ -65,7 +65,7 @@ test('ops.jsonl 记下了 navigate 与 execute', () => {
 });
 
 test('ops 每条带耗时/成败/会话与标签', () => {
-  // 来源: verify-data.mjs:L164
+  // 来源: 归档L164
   return withRoot('ops-fields', (root) => {
     const record = { at: 1_700_000_000_000, action: 'navigate', ms: 87, ok: true, session: 'c1', tab: 't1' };
     appendMany('ops', [record], root);
@@ -78,7 +78,7 @@ test('ops 每条带耗时/成败/会话与标签', () => {
 });
 
 test('ops 记录了目标 URL 与结果摘要', () => {
-  // 来源: verify-data.mjs:L165
+  // 来源: 归档L165
   return withRoot('ops-target', (root) => {
     appendMany('ops', [{ at: 1, action: 'navigate', ok: true, url: 'https://example.test/x', result: 'goto https://example.test/x' }], root);
     const [entry] = readAll('ops', root).entries;
@@ -88,7 +88,7 @@ test('ops 记录了目标 URL 与结果摘要', () => {
 });
 
 test('通用追踪覆盖 snapshot/content/screenshot/listTabs', () => {
-  // 来源: verify-data.mjs:L181
+  // 来源: 归档L181
   return withRoot('ops-actions', (root) => {
     const actions = ['snapshot', 'read', 'screenshot', 'tabs.list'];
     appendMany('ops', actions.map((action, index) => ({ at: index, action, ok: true })), root);
@@ -97,7 +97,7 @@ test('通用追踪覆盖 snapshot/content/screenshot/listTabs', () => {
 });
 
 test('追踪条目也带耗时/会话/标签', () => {
-  // 来源: verify-data.mjs:L183
+  // 来源: 归档L183
   return withRoot('ops-trace-fields', (root) => {
     appendMany('ops', [{ at: 5, action: 'snapshot', ms: 12, ok: true, session: 'c2', tab: 't3' }], root);
     const [entry] = readAll('ops', root).entries;
@@ -106,7 +106,7 @@ test('追踪条目也带耗时/会话/标签', () => {
 });
 
 test('失败操作记为 ok:false 并带错误原因', () => {
-  // 来源: verify-data.mjs:L185
+  // 来源: 归档L185
   return withRoot('ops-fail', (root) => {
     appendMany('ops', [{ at: 9, action: 'navigate', ms: 30, ok: false, error: 'BROWSER_NAV_FAILED 页面打不开' }], root);
     const [entry] = readAll('ops', root).entries;
@@ -116,7 +116,7 @@ test('失败操作记为 ok:false 并带错误原因', () => {
 });
 
 test('ops --lines 生效', () => {
-  // 来源: verify-data.mjs:L169 —— 只回最近 N 条
+  // 来源: 归档L169 —— 只回最近 N 条
   return withRoot('ops-lines', (root) => {
     appendMany('ops', [1, 2, 3, 4, 5].map((index) => ({ at: index, action: 'step', ok: true })), root);
     const { entries, total } = readAll('ops', root, 2);
@@ -128,7 +128,7 @@ test('ops --lines 生效', () => {
 // ── console / network 流 ──────────────────────────────────────────────────
 
 test('console.jsonl 抓到页面 log 与 error', () => {
-  // 来源: verify-data.mjs:L190
+  // 来源: 归档L190
   return withRoot('console-types', (root) => {
     appendMany('console', [
       { at: 1, type: 'log', text: 'hello' },
@@ -141,7 +141,7 @@ test('console.jsonl 抓到页面 log 与 error', () => {
 });
 
 test('console 记录带 URL 与所属标签', () => {
-  // 来源: verify-data.mjs:L191
+  // 来源: 归档L191
   return withRoot('console-fields', (root) => {
     appendMany('console', [{ at: 1, type: 'log', text: 'x', url: 'https://example.test/p', tab: 't2' }], root);
     const [entry] = readAll('console', root).entries;
@@ -151,7 +151,7 @@ test('console 记录带 URL 与所属标签', () => {
 });
 
 test('network.jsonl 记下 request/response 两个阶段', () => {
-  // 来源: verify-data.mjs:L196
+  // 来源: 归档L196
   return withRoot('network-phases', (root) => {
     appendMany('network', [
       { at: 1, phase: 'request', method: 'GET', url: 'https://example.test/x' },
@@ -162,7 +162,7 @@ test('network.jsonl 记下 request/response 两个阶段', () => {
 });
 
 test('response 带状态码与耗时', () => {
-  // 来源: verify-data.mjs:L197
+  // 来源: 归档L197
   return withRoot('network-response', (root) => {
     appendMany('network', [{ at: 2, phase: 'response', status: 404, ms: 33, url: 'https://example.test/missing' }], root);
     const [entry] = readAll('network', root).entries;
@@ -172,7 +172,7 @@ test('response 带状态码与耗时', () => {
 });
 
 test('抓到页面发起的 /api 请求', () => {
-  // 来源: verify-data.mjs:L198
+  // 来源: 归档L198
   return withRoot('network-api', (root) => {
     appendMany('network', [{ at: 1, phase: 'request', method: 'POST', url: 'https://example.test/api/v1/logs' }], root);
     assert.match(readAll('network', root).entries[0].url, /\/api\/v1\/logs$/);
@@ -180,7 +180,7 @@ test('抓到页面发起的 /api 请求', () => {
 });
 
 test('network 不记请求头与响应体（只记元数据）', () => {
-  // 来源: verify-data.mjs:L199
+  // 来源: 归档L199
   // 写入纪律靠调用方遵守；这里守两道：①扩展字段不会凭空出现 ②长字段一律先被 clip 截断
   return withRoot('network-meta', (root) => {
     const longBody = 'x'.repeat(5000);
@@ -200,7 +200,7 @@ test('network 不记请求头与响应体（只记元数据）', () => {
 });
 
 test('clipJson 把大对象截成一段可读文本（不落整份）', () => {
-  // 来源: verify-data.mjs:L199 的配套机制
+  // 来源: 归档L199 的配套机制
   const text = clipJson({ headers: { cookie: 'a'.repeat(1000) } }, 120);
   assert.ok(text.length <= 121, `应截断到 120 字，实际 ${text.length}`);
   assert.equal(clipJson({ a: 1 }), '{"a":1}');
@@ -209,7 +209,7 @@ test('clipJson 把大对象截成一段可读文本（不落整份）', () => {
 // ── 上限与裁剪 ────────────────────────────────────────────────────────────
 
 test('ops 超过上限时保留尾部一半（旧的在前面被裁掉）', () => {
-  // 来源: verify-data.mjs 上限裁剪语义（ops/console 1MB、network 2MB，超限保留尾部一半）
+  // 来源: 归档 上限裁剪语义（ops/console 1MB、network 2MB，超限保留尾部一半）
   return withRoot('trim-ops', (root) => {
     const maxBytes = 8_000;
     const padding = 'p'.repeat(200);
@@ -223,7 +223,7 @@ test('ops 超过上限时保留尾部一半（旧的在前面被裁掉）', () =
 });
 
 test('三条流的体积上限各自独立（network 上限是 ops 的两倍）', () => {
-  // 来源: verify-data.mjs 上限配置
+  // 来源: 归档 上限配置
   assert.equal(LOG_KINDS.ops.maxBytes, 1 << 20);
   assert.equal(LOG_KINDS.console.maxBytes, 1 << 20);
   assert.equal(LOG_KINDS.network.maxBytes, 2 << 20);
@@ -253,7 +253,7 @@ test('lines 超过上限时最多返回 MAX_READ_LINES 条', () => {
 });
 
 test('total 是文件全量行数而非返回条数（且靠增量计数累加）', () => {
-  // 来源: verify-data.mjs:L664 配套语义
+  // 来源: 归档L664 配套语义
   return withRoot('read-total', (root) => {
     appendMany('ops', [{ at: 1 }, { at: 2 }], root);
     assert.equal(readEntries('ops', { root, lines: 1 }).total, 2, '首次读数全量');
@@ -265,7 +265,7 @@ test('total 是文件全量行数而非返回条数（且靠增量计数累加�
 });
 
 test('崩溃留下的半行被跳过（不把残缺 JSON 当一条）', () => {
-  // 来源: verify-data.mjs 半行容错
+  // 来源: 归档 半行容错
   return withRoot('read-half-line', (root) => {
     appendMany('ops', [{ at: 1 }, { at: 2 }], root);
     appendFileSync(logFileFor(root, 'ops'), '{"at":3,"broken":', { mode: 0o600 });
@@ -275,7 +275,7 @@ test('崩溃留下的半行被跳过（不把残缺 JSON 当一条）', () => {
 });
 
 test('没有记录时 readOps 给空列表', () => {
-  // 来源: verify-data.mjs:L664
+  // 来源: 归档L664
   return withRoot('read-empty', (root) => {
     mkdirSync(root, { recursive: true });
     const { entries, total } = readEntries('ops', { root, lines: 10 });
@@ -297,7 +297,7 @@ test('空文件（存在但 0 字节）也按空处理', () => {
 // ── 清理语义 ──────────────────────────────────────────────────────────────
 
 test('日志清理 trim 只留最近 N 条', () => {
-  // 来源: verify-data.mjs:L549
+  // 来源: 归档L549
   return withRoot('clear-keep', (root) => {
     appendMany('ops', Array.from({ length: 6 }, (_unused, index) => ({ at: index })), root);
     assert.equal(clearEntries('ops', { root, keep: 2 }), 2);
@@ -308,7 +308,7 @@ test('日志清理 trim 只留最近 N 条', () => {
 });
 
 test('日志清理 clear 一次清空全部分类', () => {
-  // 来源: verify-data.mjs:L555
+  // 来源: 归档L555
   return withRoot('clear-all', (root) => {
     appendMany('ops', [{ at: 1 }], root);
     appendMany('console', [{ at: 1, type: 'log', text: 'x' }], root);
@@ -323,20 +323,20 @@ test('日志清理 clear 一次清空全部分类', () => {
 });
 
 test('清理未知日志类型回错（不静默当成功）', () => {
-  // 来源: verify-data.mjs:L562（旧实现是 HTTP 400；本包在能力层直接抛）
+  // 来源: 归档L562（旧实现是 HTTP 400；本包在能力层直接抛）
   return withRoot('clear-unknown', (root) => {
     assert.throws(() => clearEntries('no-such-kind', { root, keep: 0 }), /未知的观测日志类型/);
   });
 });
 
 test('写不进去时 appendEntry 返回 false（不抛）', () => {
-  // 来源: verify-data.mjs:L663
+  // 来源: 归档L663
   // 用不可写目录（普通用户对 / 没有写权限）验证「写入永不抛错」
   assert.equal(appendEntry('ops', { at: 1 }, { root: '/' }), false);
 });
 
 test('日志文件权限是 0600（console/network 可能含敏感内容）', () => {
-  // 来源: verify-data.mjs 权限要求
+  // 来源: 归档 权限要求
   return withRoot('file-mode', (root) => {
     appendMany('console', [{ at: 1, type: 'log', text: 'secret' }], root);
     const file = logFileFor(root, 'console');
@@ -532,7 +532,7 @@ const cookieFixture = (value, extra = {}) => ({
 });
 
 test('open 不记入 ops（会话创建不是一次操作）', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L166 —— ops 只记「操作」，开会话不是操作
+  // 来源: 归档L166 —— ops 只记「操作」，开会话不是操作
   await withRealService(async ({ service, origin, root }) => {
     await service.sessions.open({});
     // 守护生命周期事件（action=daemon）本来就会进 ops；这里只看"操作"类记录
@@ -548,7 +548,7 @@ test('open 不记入 ops（会话创建不是一次操作）', { skip: L3_SKIP |
 });
 
 test('读到页面 cookie（probe=1）', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L204 —— 通过 auth 注入后能原样读出来
+  // 来源: 归档L204 —— 通过 auth 注入后能原样读出来
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
     await service.auth.importCookies({ ctxId: ctx, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_PAGE)] }) });
@@ -560,7 +560,7 @@ test('读到页面 cookie（probe=1）', { skip: L3_SKIP || undefined }, async (
 });
 
 test('httpOnly cookie 也能读到（document.cookie 读不到）', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L205 —— httpOnly 只能从 Storage 层读，页面 JS 读不到
+  // 来源: 归档L205 —— httpOnly 只能从 Storage 层读，页面 JS 读不到
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
     await service.auth.importCookies({ ctxId: ctx, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_MARKED, { httpOnly: true })] }) });
@@ -576,7 +576,7 @@ test('httpOnly cookie 也能读到（document.cookie 读不到）', { skip: L3_S
 });
 
 test('读到 localStorage origin 快照', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L206 —— 导出里的 origins 必须带出真实访问过的 origin 与其 localStorage
+  // 来源: 归档L206 —— 导出里的 origins 必须带出真实访问过的 origin 与其 localStorage
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
     await service.auth.importCookies({
@@ -594,7 +594,7 @@ test('读到 localStorage origin 快照', { skip: L3_SKIP || undefined }, async 
 });
 
 test('cookie 只带稳定字段', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L207 —— 导出的 cookie 只保留稳定字段，别把内部噪声写进文件
+  // 来源: 归档L207 —— 导出的 cookie 只保留稳定字段，别把内部噪声写进文件
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
     await service.auth.importCookies({ ctxId: ctx, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_PAGE)] }) });
@@ -609,7 +609,7 @@ test('cookie 只带稳定字段', { skip: L3_SKIP || undefined }, async () => {
 });
 
 test('新会话起始是干净的', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L242 —— 新上下文不继承旧上下文的登录态
+  // 来源: 归档L242 —— 新上下文不继承旧上下文的登录态
   await withRealService(async ({ service, origin, root }) => {
     const first = await openAt(service, origin);
     await service.auth.importCookies({ ctxId: first, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_PAGE)] }) });
@@ -620,7 +620,7 @@ test('新会话起始是干净的', { skip: L3_SKIP || undefined }, async () => 
 });
 
 test('--import 把 cookie 写进活会话上下文', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L244 —— 注入到已有活上下文（不是新建），且立刻可见
+  // 来源: 归档L244 —— 注入到已有活上下文（不是新建），且立刻可见
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
     const imported = await service.auth.importCookies({ ctxId: ctx, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_CTX9)] }) });
@@ -631,7 +631,7 @@ test('--import 把 cookie 写进活会话上下文', { skip: L3_SKIP || undefine
 });
 
 test('--import 恢复 localStorage', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L245 —— 导入后按 origin 恢复 localStorage，回到目标页能读回
+  // 来源: 归档L245 —— 导入后按 origin 恢复 localStorage，回到目标页能读回
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
     const imported = await service.auth.importCookies({
@@ -646,7 +646,7 @@ test('--import 恢复 localStorage', { skip: L3_SKIP || undefined }, async () =>
 });
 
 test('页面 document.cookie 看到注入的普通 cookie', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L248
+  // 来源: 归档L248
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
     await service.auth.importCookies({ ctxId: ctx, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_PLAIN)] }) });
@@ -656,7 +656,7 @@ test('页面 document.cookie 看到注入的普通 cookie', { skip: L3_SKIP || u
 });
 
 test('页面 localStorage 看到注入的键', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L249
+  // 来源: 归档L249
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
     await service.auth.importCookies({
@@ -670,7 +670,7 @@ test('页面 localStorage 看到注入的键', { skip: L3_SKIP || undefined }, a
 });
 
 test('httpOnly cookie 注入到 Storage 层', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L250
+  // 来源: 归档L250
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
     await service.auth.importCookies({ ctxId: ctx, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_STORAGE, { httpOnly: true })] }) });
@@ -683,7 +683,7 @@ test('httpOnly cookie 注入到 Storage 层', { skip: L3_SKIP || undefined }, as
 });
 
 test('导出文件权限 0600', { skip: L3_SKIP || undefined }, async () => {
-  // 来源: verify-data.mjs:L213 —— 真导出后 stat 文件模式，而不是只看「有文件」
+  // 来源: 归档L213 —— 真导出后 stat 文件模式，而不是只看「有文件」
   await withRealService(async ({ service, origin, root }) => {
     const ctx = await openAt(service, origin);
     await service.auth.importCookies({ ctxId: ctx, url: origin, path: writeSeed(root, { cookies: [cookieFixture(COOKIE_VALUE_PAGE)] }) });

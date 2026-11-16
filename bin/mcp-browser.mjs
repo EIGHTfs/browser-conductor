@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * mcp-browser 入口：默认 stdio（MCP 的标准形态，没有网络面）；`--http` 起常驻服务（REST + MCP）。
+ * browser-conductor 入口（文件名沿用 bin/mcp-browser.mjs）：默认 stdio（MCP 的标准形态，没有网络面）；`--http` 起常驻服务（REST + MCP）。
  *
  * 两种形态为什么共用一份工具表：`tools/list` 的 inputSchema 与 REST 的报文体都来自 `lib/tools/*`，
  * 若这里再组装一次，两边就会各有一份「参数定义」——契约 §2 明确要求不维护第二份。
@@ -13,11 +13,11 @@ import { readFileSync } from 'node:fs';
 
 const PACKAGE = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
-const USAGE = `mcp-browser ${PACKAGE.version} —— 自托管浏览器 MCP server
+const USAGE = `browser-conductor ${PACKAGE.version} —— 自托管浏览器 MCP server
 
 用法：
-  mcp-browser                     以 stdio 起 MCP server（默认，无网络面）
-  mcp-browser --http [--port N]   起常驻服务：REST /api/v1/* 与 POST /api/v1/mcp（只绑 127.0.0.1）
+  browser-conductor               以 stdio 起 MCP server（默认，无网络面）
+  browser-conductor --http [--port N]   起常驻服务：REST /api/v1/* 与 POST /api/v1/mcp（只绑 127.0.0.1）
 
 选项：
   --http            启用 HTTP 形态（REST + MCP over HTTP）
@@ -31,7 +31,7 @@ const USAGE = `mcp-browser ${PACKAGE.version} —— 自托管浏览器 MCP serv
 `;
 
 /** 日志只写 stderr：stdout 留给协议帧。 */
-function makeLog(prefix = 'mcp-browser') {
+function makeLog(prefix = 'browser-conductor') {
   return (message) => process.stderr.write(`[${prefix}] ${message}\n`);
 }
 
@@ -106,7 +106,7 @@ async function main() {
 
   const { buildToolTable } = await import('../lib/index.js');
   const tools = await buildToolTable(service, { log });
-  const serverInfo = { name: 'mcp-browser', version: PACKAGE.version };
+  const serverInfo = { name: 'browser-conductor', version: PACKAGE.version };
   if (options.mode === 'stdio') {
     const { serveStdio } = await import('../lib/mcp/server.mjs');
     log(`stdio 就绪（${tools.length} 个工具），等待客户端请求`);
@@ -146,6 +146,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  process.stderr.write(`[mcp-browser] 启动失败：${error?.stack ?? error}\n`);
+  process.stderr.write(`[browser-conductor] 启动失败：${error?.stack ?? error}\n`);
   process.exitCode = 1;
 });

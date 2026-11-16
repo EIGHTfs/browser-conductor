@@ -1,7 +1,7 @@
 /**
  * 规格：页面能力（导航/快照/读取/操作/求值）
  *
- * 全部来自参考实现的 verify-provider.mjs（共 110 条断言），按两路转换：
+ * 由历史验收断言集（110 条）按两路转换而来：
  *   A 类 · 旧 provider 接口概念 → 改写成新 service 门面（available() → daemon.status().running、
  *          open() 的 session id → sessions.open() 的 { ctx }、execute → page.evaluate、check/clearField → setValue{checked}）
  *   B 类 · 页面行为 → 直接用真浏览器跑（snapshot/a11y/read/wait/click/type/scroll/extract/screenshot/download/tabs）
@@ -52,7 +52,7 @@ const L3_SKIP = !L3_KERNEL
   ? '本机没有可用内核（设 MCP_BROWSER_CHROME 或用 wrapper）'
   : (!L3_PLAYWRIGHT ? 'driver 不可加载（未安装 playwright-core/playwright）' : false);
 
-// ── 本地测试站点：页面结构与 verify-provider.mjs 的 HOME 页保持一致 ──
+// ── 本地测试站点：页面结构与 历史断言集 的 HOME 页保持一致 ──
 // 为什么照抄那套 DOM：#agree/#pick/#editable/#emoji 这些元素就是原断言依赖的形状，
 // 换一套 DOM 等于把断言换成"另一条规格"。页面文本保持原样（CJK 只影响像素渲染，不影响文本断言）。
 const HOME = (base) => `<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>CDP 测试页</title></head>

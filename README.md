@@ -65,6 +65,8 @@ dsh plugin add browser-conductor
 
 工具名 `browser_conductor__{conductor,status,snapshot,a11y,read,observe,auth}`，不经 MCP client。
 
+装好后宿主日志里应出现一行：`[browser-conductor] DSH 壳已注册 7 个工具：browser_conductor__conductor, __status, …`（没这行说明没生效）。
+
 ```bash
 browser_conductor__conductor  steps=[{"action":"open","url":"https://example.com"}]
 browser_conductor__status     action=state

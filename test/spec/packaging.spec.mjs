@@ -25,7 +25,7 @@ const FORBIDDEN_PATH_PATTERNS = [
 ];
 
 /** 包里允许出现的顶层条目（与 package.json 的 files 白名单一致）。 */
-const ALLOWED_TOP_LEVEL = new Set(['README.md', 'LICENSE', 'CHANGELOG.md', 'package.json', 'bin', 'lib', 'docs']);
+const ALLOWED_TOP_LEVEL = new Set(['README.md', 'LICENSE', 'CHANGELOG.md', 'package.json', 'bin', 'lib']);
 
 let packResult;
 
@@ -41,7 +41,7 @@ before(() => {
 
 test('package.json 的 files 白名单只含运行必需项', () => {
   const files = PACKAGE_JSON.files ?? [];
-  assertDeepEqualSet(files, ['bin', 'lib', 'docs', 'README.md', 'LICENSE', 'CHANGELOG.md']);
+  assertDeepEqualSet(files, ['bin', 'lib', 'README.md', 'LICENSE', 'CHANGELOG.md']);
 });
 
 test('tarball 里不含 ui/ shared/ test/ scripts/ .trash/ node_modules/', () => {
@@ -49,6 +49,13 @@ test('tarball 里不含 ui/ shared/ test/ scripts/ .trash/ node_modules/', () =>
     .map((entry) => entry.path)
     .filter((path) => /^(ui|shared|test|scripts|\.trash|node_modules)\//.test(path));
   assertEmpty(offenders);
+});
+
+test('tarball 里不含 docs/（仓库文档不进包，用户只看 README）', () => {
+  const offenders = packResult.files
+    .map((entry) => entry.path)
+    .filter((path) => /^docs\//.test(path));
+  assertEmpty(offenders, 'docs/ 是仓库文档，不该随包发布——解释性内容留在仓库，包内只保留 README');
 });
 
 test('tarball 里不含 cordis.patch.yml（主包不是 DSH 插件）', () => {

@@ -63,7 +63,79 @@ export async function run(args, { ctx, config, log }) { … }        // 返回�
 
 ---
 
-## 二、16 个工具契约
+## 二、7 个工具契约
+
+工具面从 16 个收敛为 7 个：**1 个流程工具 + 6 个读工具**。
+
+| 工具 | 职责 | 为什么这样切 |
+|---|---|---|
+| `conductor` | 按 `steps` 顺序执行 10 种写动作 | 写操作是确定性的，可编排；一次调用做完多步，省往返 |
+| `status` | 守护/上下文状态 + `setViewport` + `challenge` | 看全局状态，不是页面序列 |
+| `snapshot` | 可交互元素 + 坐标 | **结果决定下一步**，不能预编排 |
+| `a11y` | 无障碍树（含 heading） | 同上 |
+| `read` | 正文/markdown/extract/value | 同上 |
+| `observe` | ops/console/network + history + replay | 同上 |
+| `auth` | 登录态导出/导入 | 一个完整操作，不是序列步骤 |
+
+被合并进 `conductor` 的 10 个动作：`open` / `navigate` / `wait` / `click` / `type` / `set_value` / `eval` / `tabs` / `screenshot` / `download`。
+下文 §2.2~§2.12 保留这些动作的**参数契约原文**，作为 `steps[].action` 的参数依据（章节标题已标注「现为 conductor 的 action」）。
+
+### 2.0 `conductor` — 流程工具（多步编排）
+
+```jsonc
+parameters: {
+  type: 'object',
+  properties: {
+    steps: {
+      description: '步骤列表；单个对象也接受（等价长度 1 的数组）',
+      oneOf: [
+        { type: 'array', items: { type: 'object' } },
+        { type: 'object' }
+      ]
+    },
+    onError: { type: 'string', enum: ['stop', 'continue'], default: 'stop' },
+    ctx: { type: 'string', description: '各 step 的默认上下文（step 内可覆盖）' }
+  },
+  required: ['steps']
+}
+```
+
+**每个 step 的形状**：`{ action, ...该 action 的参数 }`，`action` 取值见下表；`ctx` / `tab` 可在 step 级覆盖顶层默认值。
+
+| `action` | 参数来源（见对应章节） |
+|---|---|
+| `open` | §2.2（`url` / `newTab` / `brief` / `viewport`） |
+| `navigate` | §2.3（`action` goto/back/forward/reload/scroll / `url` / `waitUntil` / `timeoutMs`） |
+| `wait` | §2.4（`selector` / `state` / `url` / `loaded` / `timeoutMs`） |
+| `click` | §2.8（`target` / `x`,`y` / `button` / `clickCount` / `timeoutMs`） |
+| `type` | §2.9（`text` / `key` / `target`） |
+| `set_value` | §2.10（`target` / `value` / `label` / `checked` / `clear` / `fields` / `submit`） |
+| `eval` | §2.11（`script` / `args`） |
+| `tabs` | §2.12（`action` list/switch/close/reset/reset_context / `tab`） |
+| `screenshot` | §2.13（`format` / `fullPage` / `savePath` / `maxWidth` / `maxHeight`） |
+| `download` | §2.14（`url` / `savePath`） |
+
+**返回**：
+
+```js
+{
+  ok: boolean,                    // 全部成功才 true
+  steps: [
+    { index: 0, action: 'open',  ok: true,  ms: 250, result: { ctx, tab, url, title } },
+    { index: 1, action: 'click', ok: false, ms: 10000, error: { code, message, hint, context } }
+  ],
+  stopped: number | null,         // 停在第几步（0-based），全成功为 null
+  summary: { total: number, ok: number, failed: number },
+  ctx: string                     // 最终活动上下文，便于后续调用
+}
+```
+
+**语义（四条硬约定）**：
+
+1. **部分成功必须可见**：某步失败时，已完成步骤的 `result` 保留在 `steps` 里，`stopped` 指出停在哪一步
+2. **`onError:'stop'`（默认）**：失败即停，`steps.length` 等于已执行步数（后续步不出现）
+3. **`onError:'continue'`**：失败步仍有 `error`，后续步照常执行
+4. **每步独立记 ops**（带 `index`），排障时能定位到具体哪一步
 
 ### 2.1 `browser_status` — 只读状态与控制面
 

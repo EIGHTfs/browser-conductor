@@ -12,11 +12,19 @@ if (!baseUrl) {
   process.exit(1);
 }
 
-// token 可从状态文件读
+// token：命令行参数优先，其次 MCPB_STATE 指向的状态文件（不写死本机路径）
 let token = tokenArg;
 if (!token) {
-  const statePath = process.env.MCPB_STATE ?? '/volume1/@appdata/DeepSeekHarness-NAS/0.2.2-rc.1/.dsh/mcp-browser-service/service.json';
+  const statePath = process.env.MCPB_STATE;
+  if (!statePath) {
+    console.error('需要 token 参数，或设 MCPB_STATE 指向 service.json（或用 MCPB_TOKEN 直接给 token）');
+    process.exit(1);
+  }
   token = JSON.parse(readFileSync(statePath, 'utf8')).token;
+}
+if (!token) {
+  console.error('状态文件里没有 token；用第二个参数直接给 token');
+  process.exit(1);
 }
 
 const headers = { authorization: `Bearer ${token}` };

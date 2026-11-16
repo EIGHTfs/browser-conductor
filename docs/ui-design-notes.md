@@ -19,7 +19,101 @@
 | 4 | **ARIA 语义做全**：`role="tree"` / `aria-live="polite"` / `aria-expanded` / `role="status"` | 无障碍树是 AI 读页面的主要通道 |
 | 5 | **favicon 用内联 data URI** | 避免 `/favicon.ico` 404；控制台零错误是判断页面健康的基线 |
 
-## 三、网络层（`ui/web/api.js`，唯一一层）
+## 三、组件与交互（工厂化 + 声明式）
+
+UI 由**三层工厂 + 一份纯数据 schema** 组成。任何一层绕过工厂直接操作 DOM 或绑事件，都算违约。
+
+```
+schema.js        纯数据：分组 → 控件 → 选项/交互声明（无渲染代码）
+   ↓
+view.js          渲染器：按 schema 生成 DOM，用元素工厂建节点、交互工厂接线
+   ↓
+dom.js           元素工厂：el(tag, { class, text, attrs, on })
+interactions.js  交互工厂：bind / delegate / destroy / size
+```
+
+### 1. 元素工厂（`ui/web/dom.js`）
+
+```js
+el('button', { class: 'mini-btn', text: '保存', attrs: { title: '保存当前设置' }, on: { click: save } })
+```
+
+| # | 约束 | 理由 |
+|---|---|---|
+| 1 | **禁止 `innerHTML` 拼装节点**（除固定文案常量） | 拼接会引入注入风险，且样式容易内联进字符串 |
+| 2 | **禁止 `el.style.*` / `style="..."`** | 样式只认 class 与 `data-*`（见二·2、二·3） |
+| 3 | 属性、文本、事件统一走工厂参数 | 一处出口，便于统一加属性白名单 |
+| 4 | 返回原生 DOM 节点（不是包装对象） | 避免为「框架感」付出调试成本 |
+
+### 2. 交互工厂（`ui/web/interactions.js`）
+
+```js
+const ix = createInteractions(root);
+
+ix.bind(el, 'click', onClick);            // 直接绑定，返回解绑函数
+ix.delegate('click', '[data-act]', fn);   // 事件委托：N 个子项只绑 1 次
+ix.size;                                  // 当前绑定数（供断言）
+ix.destroy();                             // 一次解绑全部
+```
+
+| # | 约束 | 理由 |
+|---|---|---|
+| 1 | **所有监听必须经交互工厂登记**，禁止裸 `addEventListener` | 散落的监听在组件销毁后不解绑 → 泄漏 + 已销毁组件仍响应事件 |
+| 2 | **列表/表格类一律用 `delegate`** | N 个子项绑 N 次，重建时更容易漏解绑 |
+| 3 | **组件销毁、面板重建前必须 `destroy()`** | 本 UI 会反复重建（切 tab、断线重连、状态刷新） |
+| 4 | 暴露 `size` 供断言「重建后绑定数不增长」 | 泄漏是「越用越卡」型故障，靠肉眼看不出来 |
+| 5 | 交互工厂**不做业务逻辑**，只负责登记与解绑 | 混进业务就无法复用于下一个组件 |
+
+**泄漏断言（每个会重建的组件都要有）**：
+
+```js
+render(ix);  const n1 = ix.size;      // 首次渲染
+ix.destroy(); render(ix);             // 重建
+assert.equal(ix.size, n1);            // 绑定数不增长 = 没泄漏
+```
+
+### 3. 声明式 schema（`ui/web/schema.js`）
+
+控件只声明**是什么**，不写怎么渲染：
+
+```js
+/** @typedef {{ kind: string, id?: string, label?: string, options?: Array<{text: string, value: string}>,
+ *              buttons?: string[], note?: string, values?: string[], pending?: boolean,
+ *              on?: Record<string, Function> }} Control */
+/** @typedef {{ id: string, title: string, defaultOpen?: boolean, controls: Control[] }} Group */
+```
+
+控件种类**只允许六种**（超出就不做，别把渲染器写成半个框架）：
+
+| `kind` | 形态 | 关键字段 |
+|---|---|---|
+| `segmented` | 分段按钮组（单选） | `options` + `values` + `on.change` |
+| `switch` | 开关 | `on.change` |
+| `actions` | 一组动作按钮 | `buttons` + `on.<action>` |
+| `slider` | 滑块 | `min`/`max`/`step`/`values` |
+| `dynamic-list` | 动态内容容器（由接线方按数据填） | `id` |
+| `note` | 纯说明文字 | `note` |
+
+**两条铁律**：
+
+1. **不允许「看着能点却没反应」** —— 要么有真实行为，要么 `disabled` + `data-pending="true"`。
+2. **控件声明了 `values` 才算已接线** —— 没有 `values` 就是没接线，必须渲染成 pending 态。
+
+理由：这两条让「声明了但没实现」的缺陷**不可能静默存在**——没接线的东西在界面上就是灰的。
+
+### 4. 解耦要求（UI / 逻辑 / 样式）
+
+| 层 | 只做什么 | 禁止 |
+|---|---|---|
+| `index.html` | 骨架：区域容器、`<canvas>`/`<img>`、脚本引入 | 不写业务控件、不写内联样式 |
+| `schema.js` | 控件清单与交互声明（纯数据） | 不 import DOM、不出现 class 名以外的样式信息 |
+| `view.js` | schema → DOM | 不硬编码控件清单、不写样式值 |
+| `*.css` | 样式（class + `data-*` 选择器） | 不用 `!important` 兜底布局 |
+| `app.js` | 业务逻辑（调 api、切状态） | 不直接操作 DOM（走 view 与工厂） |
+
+
+
+## 四、网络层（`ui/web/api.js`，唯一一层）
 
 ```js
 getJson(path, { signal })    // 重试：网络错误 / 超时 / 5xx
@@ -38,7 +132,7 @@ postStream(path, body)       // 流式：不走固定超时
 
 重试与超时集中在这一层，调用点不各写一遍——调用点会越来越多，分散实现必然漂移。
 
-## 四、自诊断（`ui/web/diag.js`）
+## 五、自诊断（`ui/web/diag.js`）
 
 页面对外暴露 `window.__DIAG__`，供脚本与 AI 取证。
 
@@ -53,7 +147,7 @@ postStream(path, body)       // 流式：不走固定超时
 
 作用：页面报错时**不需要「浏览器会话还开着」**，也不用人工转述控制台——直接读落盘文件。
 
-## 五、就绪状态机（`ui/web/ready.js`）
+## 六、就绪状态机（`ui/web/ready.js`）
 
 阶段：`shell` / `stage` / `sidebar` / `panel` / `statusbar` / `frame`
 状态：`pending` / `mounted` / `painted` / `settled` / `interactive` / `failed`
@@ -68,7 +162,7 @@ postStream(path, body)       // 流式：不走固定超时
 | 6 | 对外暴露只读查询（`window.__READY__.snapshot()`） | 让 AI/脚本直接问「画出来没 / 能交互没」，不用截图猜、不用等固定时间 |
 | 7 | 阶段按实际收敛，**不虚设** | 为对齐而设的假阶段会让状态永远停在 pending |
 
-## 六、UI 状态单一真相源
+## 七、UI 状态单一真相源
 
 | # | 约束 | 理由 |
 |---|---|---|
@@ -79,7 +173,7 @@ postStream(path, body)       // 流式：不走固定超时
 | 5 | 能力不支持时：**保留值、不下发、不渲染**，切回支持后再生效 | 回落默认值会悄悄改掉用户的选择 |
 | 6 | 默认值只有一个来源（schema），其他地方只派生 | 多处默认值必然漂移 |
 
-## 七、验证要求
+## 八、验证要求
 
 按 `frontend-render-selfcheck`：**交付前必须真的打开页面看**。
 
@@ -92,7 +186,7 @@ postStream(path, body)       // 流式：不走固定超时
 | 5 | 故意填错 token → 显示「认证失败」而不是无限重试 |
 | 6 | 报告如实写「验证了什么、没验证什么」 |
 
-## 八、不做的事
+## 九、不做的事
 
 | 不做 | 理由 |
 |---|---|

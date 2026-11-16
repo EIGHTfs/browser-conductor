@@ -137,6 +137,31 @@ parameters: {
 3. **`onError:'continue'`**：失败步仍有 `error`，后续步照常执行
 4. **每步独立记 ops**（带 `index`），排障时能定位到具体哪一步
 
+**`summary` 的语义（容易误读，写死）**：
+
+```js
+summary: {
+  total: number,   // **计划步数**（= steps 入参长度，不是执行了几步）
+  ok: number,      // 实际成功步数
+  failed: number   // 实际失败步数
+}
+```
+`total` 与 `ok+failed` 不等，就说明有步骤因为 `onError:'stop'` 没被执行——这是调用方判断「是不是提前停了」的直接依据。
+
+**失败帧的形状（协议超集，明确允许）**：
+
+```js
+// 成功：{ ok: true, steps, stopped: null, summary, ctx }
+// 失败：
+{ ok: false, error: { code, message, hint?, context? },
+  steps, stopped, summary, ctx }
+```
+- **顶层必须有 `error`**：MCP 的 `isError` 与 HTTP 状态码需要可用的错误码，否则只能退化成 `BROWSER_INTERNAL`
+- **失败时仍带 `steps` / `stopped` / `summary` / `ctx`**：只回 `{code,message,hint}` 会把编排信息全部丢弃，调用方无法知道跑到第几步、前几步做了什么
+- 这是对通用失败帧（`{code,message,hint,context}`）的**超集**，不是替代——通用帧的四个字段仍然齐全
+
+**单步截图例外**：`steps` 只有一个 `screenshot` 动作且未给 `savePath` 时，返回 **image content**（等价于直接调截图）；多步串联中出现截图则回 text（否则其它步的结果会丢）。
+
 ### 2.1 `browser_status` — 只读状态与控制面
 
 ```jsonc

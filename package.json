@@ -1,5 +1,5 @@
 {
-  "name": "mcp-browser",
+  "name": "browser-conductor",
   "version": "0.0.1",
   "description": "自托管的浏览器 MCP server + DSH 插件：单例 CDP 守护进程跑在回环 token 代理之后，16 个按任务切分的工具，观测日志可读。任何 MCP 客户端都能用。",
   "type": "module",
@@ -8,7 +8,9 @@
     "node": ">=20"
   },
   "bin": {
-    "mcp-browser": "bin/mcp-browser.mjs"
+    "browser-conductor": "bin/mcp-browser.mjs",
+    "mcp-browser": "bin/mcp-browser.mjs",
+    "browsersvc": "bin/browsersvc.mjs"
   },
   "main": "./lib/index.js",
   "exports": {

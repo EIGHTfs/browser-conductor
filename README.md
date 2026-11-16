@@ -2,40 +2,43 @@
 
 自托管浏览器能力包：一份实现，两张协议面，客户端形态自由。
 
-- **MCP 面**（给 AI）：`npx mcp-browser`，stdio。任何 MCP 客户端可用。
+- **MCP 面**（给 AI）：`npx browser-conductor`，stdio。任何 MCP 客户端可用。
 - **HTTP 面**（给客户端）：本地 `/api/v1/*`，回环 + Bearer token。网页、移动端、桌面壳、脚本都走它。
 
 完整契约见 `docs/contract-proposal.md`（16 个工具的 schema 与 HTTP 路由）；包内分层见 `docs/internal-api.md`。
 
 ## 工具
 
-16 个，按任务切，一次任务通常 1–2 次调用。
+7 个：1 个流程工具 + 6 个读工具。
 
 | 工具 | 做什么 | 关键参数（省略说明） |
 |---|---|---|
-| `browser_status` | 只读状态与控制面 | `action`：state / challenge |
-| `browser_open` | 开上下文、开标签 | `url`：省略则开空白页 |
-| `browser_navigate` | 导航与视口内移动 | `action`：goto / back / forward / refresh / scroll |
-| `browser_wait` | 条件等待 | `selector` / `url` / `loaded` / `timeoutMs` |
-| `browser_snapshot` | 可交互元素与坐标 | — |
-| `browser_a11y` | 无障碍树 | `maxNodes` |
-| `browser_read` | 读内容（content / markdown / extract / value 四合一） | `mode`；`maxChars` |
-| `browser_click` | 点击 | `target`（语义定位）或 `x`+`y` |
-| `browser_type` | 文本与按键 | `text` 或 `key` |
-| `browser_set_value` | 表单写入（五合一） | `target`；`value` / `checked` / `fields` |
-| `browser_eval` | 页面内求值 | `script`；`args` |
-| `browser_tabs` | 标签管理 | `action`：list / switch / close / reset |
-| `browser_screenshot` | 截图 | `format`；`savePath`（省略则回内联图） |
-| `browser_download` | 下载 | `url`；`savePath`（必须在下载目录内） |
-| `browser_observe` | 观测与回放 | `action`：logs / clear |
-| `browser_auth` | 登录态存取 | `action`：export / import；`path` |
+| `conductor` | 按 `steps` 顺序执行多步写操作 | `steps`（数组或单对象）；`onError`：stop / continue；`ctx` |
+| `status` | 状态与控制面 | `action`：state / challenge / setViewport |
+| `snapshot` | 可交互元素与坐标 | `maxElements` |
+| `a11y` | 无障碍树 | `maxNodes` |
+| `read` | 读内容（content / markdown / extract / value 四合一） | `mode`；`maxChars`；`compact` |
+| `observe` | 观测与回放 | `action`：logs / entry / history / replay / clear |
+| `auth` | 登录态存取 | `action`：export / import；`path` |
+
+`conductor` 的 `steps[].action` 支持 10 种：`open` / `navigate` / `wait` / `click` / `type` / `set_value` / `eval` / `tabs` / `screenshot` / `download`，参数与各自原本的工具一致。
+
+```jsonc
+{ "steps": [
+  { "action": "open", "url": "https://example.com" },
+  { "action": "wait", "selector": "#form" },
+  { "action": "click", "target": { "by": "css", "value": "#submit" } }
+] }
+```
+
+返回 `{ ok, steps:[{index,action,ok,ms,result|error}], stopped, summary, ctx }`；失败时顶层另有 `error`，且已完成步骤的结果保留。
 
 ## 接进客户端
 
 MCP（任意客户端，以 stdio 为例）：
 
 ```json
-{ "mcpServers": { "mcp-browser": { "command": "npx", "args": ["mcp-browser"] } } }
+{ "mcpServers": { "browser-conductor": { "command": "npx", "args": ["browser-conductor"] } } }
 ```
 
 HTTP 面直接调（token 在守护进程状态文件里，0600）：

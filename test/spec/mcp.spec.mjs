@@ -101,18 +101,14 @@ const callTool = (name, args = {}) => dispatcher.handle({ jsonrpc: '2.0', id: 1,
 
 // ── tools/list ──
 
-test('tools/list 返回 16 个工具，名字与 lib/tools/ 目录一一对应', async () => {
+test('tools/list 返回 7 个工具（裸名），与工具表一致', async () => {
   const response = await dispatcher.handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
   const names = response.result.tools.map((item) => item.name).sort();
 
-  const { readdir } = await import('node:fs/promises');
-  const dirs = (await readdir(new URL('../../lib/tools/', import.meta.url), { withFileTypes: true }))
-    .filter((entry) => entry.isDirectory() && entry.name.startsWith('browser_'))
-    .map((entry) => entry.name)
-    .sort();
-
-  assert.equal(names.length, 16, `工具数应为 16，实际 ${names.length}`);
-  assert.deepEqual(names, dirs, 'tools/list 的工具名必须与 lib/tools/ 目录一一对应');
+  // 目录按历史保留 browser_xxx 命名，但工具名是裸名——所以比的是工具表里的 name，不是目录名。
+  assert.equal(names.length, 7, `工具数应为 7，实际 ${names.length}：${names.join(',')}`);
+  assert.deepEqual(names, ['a11y', 'auth', 'conductor', 'observe', 'read', 'snapshot', 'status']);
+  assert.deepEqual(names, tools.map((tool) => tool.name).sort(), 'tools/list 必须与 buildToolTable 给的表一致');
 });
 
 test('每个工具都有 name / description / inputSchema 三项且均非空', async () => {
@@ -134,15 +130,18 @@ test('inputSchema 与 DSH 形态复用同一份（不维护第二份参数定义
   }
 });
 
-test('工具名统一带 browser_ 前缀，避免多 server 并存时撞名', async () => {
+test('工具名是裸名（前缀由各协议面自己加，避免重复成 mcp__x__browser_open）', async () => {
   const response = await dispatcher.handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
-  for (const item of response.result.tools) assert.ok(item.name.startsWith('browser_'), `${item.name} 少了 browser_ 前缀`);
+  for (const item of response.result.tools) {
+    assert.ok(!item.name.startsWith('browser_'), `${item.name} 还带旧前缀`);
+    assert.match(item.name, /^[a-z][a-z0-9_]*$/, `${item.name} 不是合法的裸名`);
+  }
 });
 
 // ── tools/call ──
 
 test('tools/call 成功时返回 content 数组，首项为 text 且内容是 JSON 字符串', async () => {
-  const response = await callTool('browser_status');
+  const response = await callTool('status');
   assert.ok(Array.isArray(response.result.content), 'content 应是数组');
   assert.equal(response.result.content[0].type, 'text');
   const parsed = JSON.parse(response.result.content[0].text);
@@ -150,12 +149,16 @@ test('tools/call 成功时返回 content 数组，首项为 text 且内容是 JS
 });
 
 test('tools/call 失败时返回 isError=true，且文本里带 code 与 hint', async () => {
-  // 空参数的 click 一定失败：既没有 target 也没有坐标（这是工具语义，不是协议错）。
-  const response = await callTool('browser_click');
-  assert.equal(response.result.isError, true);
+  // conductor 里跑一个「既没 target 也没坐标」的 click 步骤 → 该步失败 → 整个流程 ok:false（工具语义失败，不是协议错）
+  const response = await callTool('conductor', { steps: { action: 'click' } });
+  assert.equal(response.result.isError, true, JSON.stringify(response.result));
   const parsed = JSON.parse(response.result.content[0].text);
   assert.equal(parsed.code, 'BROWSER_TARGET_INVALID');
   assert.ok(typeof parsed.hint === 'string' && parsed.hint.length > 0, 'hint 缺失');
+  // 部分成功可见：失败的步骤同样在 steps 里，且 stopped 指位
+  assert.equal(parsed.stopped, 0);
+  assert.equal(parsed.steps.length, 1);
+  assert.equal(parsed.steps[0].ok, false);
 });
 
 test('未知工具名返回协议错误，而不是抛异常终止连接', async () => {
@@ -166,7 +169,7 @@ test('未知工具名返回协议错误，而不是抛异常终止连接', async
 });
 
 test('参数不符合 inputSchema 时返回 isError=true，并指出哪个字段不合法', async () => {
-  const response = await callTool('browser_snapshot', { maxElements: 'many' });
+  const response = await callTool('snapshot', { maxElements: 'many' });
   assert.equal(response.result.isError, true);
   const text = response.result.content[0].text;
   assert.ok(text.includes('maxElements'), `应指出字段名，实际：${text}`);
@@ -186,16 +189,16 @@ test('空参数对象可以调用（所有参数都有默认值或可省略）',
   }
 });
 
-test('browser_screenshot 未给 savePath 时返回 image content（data + mimeType）', async () => {
-  const response = await callTool('browser_screenshot');
+test('conductor 单步 screenshot 未给 savePath 时返回 image content（data + mimeType）', async () => {
+  const response = await callTool('conductor', { steps: { action: 'screenshot', format: 'png' } });
   const content = response.result.content[0];
-  assert.equal(content.type, 'image');
+  assert.equal(content.type, 'image', JSON.stringify(response.result).slice(0, 200));
   assert.ok(typeof content.data === 'string' && content.data.length > 0, 'data 应是 base64');
   assert.equal(content.mimeType, 'image/png');
   assert.equal(response.result.isError, undefined, '成功不应带 isError');
 });
 
-test('耗时工具（browser_wait）在支持 progress 的客户端上推送通知，不支持时静默降级', async () => {
+test('conductor（含 wait 步骤）在支持 progress 的客户端上推送通知，不支持时静默降级', async () => {
   /** 跑一次 stdio 会话，收集所有帧（响应帧 + 通知帧）。 */
   const runSession = async (messages) => {
     const input = new PassThrough();
@@ -222,7 +225,7 @@ test('耗时工具（browser_wait）在支持 progress 的客户端上推送通�
 
   // 半 1：客户端声明支持（带 _meta.progressToken）→ 必须收到 notifications/progress
   const supported = await runSession([
-    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'browser_wait', arguments: { loaded: true }, _meta: { progressToken: 'spec-progress-1' } } },
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'conductor', arguments: { steps: { action: 'wait', loaded: true } }, _meta: { progressToken: 'spec-progress-1' } } },
   ]);
   const progressFrames = supported.filter((frame) => frame.method === 'notifications/progress');
   assert.ok(progressFrames.length >= 1, `声明支持却没收到 progress：${JSON.stringify(supported)}`);
@@ -233,16 +236,16 @@ test('耗时工具（browser_wait）在支持 progress 的客户端上推送通�
   assert.equal(JSON.parse(supportedResult.result.content[0].text).ok, true, '发过通知后结果必须照常返回');
 
   // 半 2：客户端不声明 → 一条通知都不许有（静默降级），结果照常
-  const silent = await runSession([{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'browser_wait', arguments: { loaded: true } } }]);
+  const silent = await runSession([{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'conductor', arguments: { steps: { action: 'wait', loaded: true } } } }]);
   assert.equal(silent.filter((frame) => frame.method === 'notifications/progress').length, 0, '不支持进度的客户端不该收到通知');
   assert.equal(JSON.parse(silent.find((frame) => frame.id === 1).result.content[0].text).ok, true, '降级时结果必须正常');
 
-  // 半 3：快工具即使带 token 也不发（白名单只含 browser_wait / browser_download）
-  const fastTool = await runSession([{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'browser_status', arguments: {}, _meta: { progressToken: 'spec-progress-2' } } }]);
+  // 半 3：快工具（status）即使带 token 也不发（白名单只含 conductor）
+  const fastTool = await runSession([{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'status', arguments: {}, _meta: { progressToken: 'spec-progress-2' } } }]);
   assert.equal(fastTool.filter((frame) => frame.method === 'notifications/progress').length, 0, '快工具不该发进度通知');
 });
 
-// ── browser_open 的可选 brief（页面概要） ──
+// ── conductor 的 open 步骤：可选 brief（页面概要） ──
 
 /**
  * brief 专用的假能力层：一页 3 个标题 + 3 个可交互元素 + 正文里塞了本机临时路径。
@@ -278,86 +281,83 @@ function fakeBriefService({ failA11y = false, snapshotTruncated = false } = {}) 
   return { service, calls };
 }
 
-test('browser_open 省略 brief 时返回值与旧版逐字节一致（向后兼容）', async () => {
-  const { service } = fakeBriefService();
+/** conductor 单步 open → 那一步的产物（result 在 steps[0].result 里，不在顶层）。 */
+async function openStep(service, args) {
   const tools = await buildToolTable(service);
-  const openTool = tools.find((tool) => tool.name === 'browser_open');
+  const result = await tools.find((tool) => tool.name === 'conductor').run({ steps: { action: 'open', ...args } });
+  return { result, step: result.steps?.[0] };
+}
 
-  const withoutBrief = await openTool.run({ url: 'https://a.test/' });
-  const explicitFalse = await openTool.run({ url: 'https://a.test/', brief: false });
+test('conductor 单步 open 省略 brief 时产物形状与旧版逐字节一致（向后兼容）', async () => {
+  const { service } = fakeBriefService();
+  const withoutBrief = await openStep(service, { url: 'https://a.test/' });
+  const explicitFalse = await openStep(service, { url: 'https://a.test/', brief: false });
 
-  // 旧版的形状是 { ok, ctx, tab, url, title } —— 一个字段都不许多
-  assert.deepEqual(Object.keys(withoutBrief).sort(), ['ctx', 'ok', 'tab', 'title', 'url']);
-  assert.equal(JSON.stringify(withoutBrief), JSON.stringify(explicitFalse), 'brief 省略与 brief:false 必须完全一致');
-  assert.deepEqual(withoutBrief, { ok: true, ctx: 'c1', tab: 't1', url: 'https://a.test/', title: 'T' });
+  const payload = withoutBrief.step.result;
+  // brief 关闭时那一步的产物就是旧版 open 的返回值：{ ok? } 之外的 ctx/tab/url/title，不多一个字段
+  assert.deepEqual(Object.keys(payload).sort(), ['ctx', 'tab', 'title', 'url']);
+  assert.equal(JSON.stringify(payload), JSON.stringify(explicitFalse.step.result), 'brief 省略与 brief:false 必须完全一致');
+  assert.deepEqual(payload, { ctx: 'c1', tab: 't1', url: 'https://a.test/', title: 'T' });
+  assert.equal(withoutBrief.result.ok, true);
 });
 
-test('browser_open brief:true 返回 interactiveCount/headings/textPreview 三项概要', async () => {
+test('conductor 单步 open + brief:true 返回 interactiveCount/headings/textPreview 三项概要', async () => {
   const { service } = fakeBriefService();
-  const tools = await buildToolTable(service);
-  const openTool = tools.find((tool) => tool.name === 'browser_open');
+  const { step } = await openStep(service, { url: 'https://a.test/', brief: true });
 
-  const result = await openTool.run({ url: 'https://a.test/', brief: true });
-  assert.equal(result.ok, true);
-  assert.equal(result.ctx, 'c1', 'brief 不能改变主契约字段');
-  assert.equal(typeof result.brief, 'object');
-  assert.equal(typeof result.brief.interactiveCount, 'number', 'interactiveCount 必须是数字');
-  assert.ok(result.brief.interactiveCount > 0, 'interactiveCount 应大于 0');
-  assert.ok(Array.isArray(result.brief.headings), 'headings 必须是数组');
-  assert.ok(result.brief.headings.length <= 3, `headings 最多 3 条，实际 ${result.brief.headings.length}`);
-  assert.equal(result.brief.headings[0], '标题一');
-  assert.equal(typeof result.brief.textPreview, 'string');
-  assert.ok(Array.from(result.brief.textPreview).length <= 200, `textPreview 不得超过 200 字，实际 ${Array.from(result.brief.textPreview).length}`);
-  assert.equal(typeof result.brief.truncated, 'boolean');
+  assert.equal(typeof step.result.brief, 'object');
+  assert.equal(typeof step.result.brief.interactiveCount, 'number');
+  assert.ok(step.result.brief.interactiveCount > 0, 'interactiveCount 应大于 0');
+  assert.ok(Array.isArray(step.result.brief.headings), 'headings 必须是数组');
+  assert.ok(step.result.brief.headings.length <= 3, `headings 最多 3 条：${step.result.brief.headings.length}`);
+  assert.equal(step.result.brief.headings[0], '标题一');
+  assert.ok(Array.from(step.result.brief.textPreview).length <= 200, 'textPreview 不得超过 200 字');
+  assert.equal(typeof step.result.brief.truncated, 'boolean');
 });
 
-test('browser_open brief 的 truncated 覆盖「元素数到 200 上限」的情况', async () => {
-  // 裁决：interactiveCount 封顶 200 时**不加新字段**，用已有的 truncated 表示「这不是真实总数」。
+test('conductor open 步骤的 brief.truncated 覆盖「元素数到 200 上限」的情况', async () => {
   const { service } = fakeBriefService({ snapshotTruncated: true });
-  const tools = await buildToolTable(service);
-  const result = await tools.find((tool) => tool.name === 'browser_open').run({ url: 'https://a.test/', brief: true });
+  const { step } = await openStep(service, { url: 'https://a.test/', brief: true });
 
-  assert.equal(result.brief.truncated, true, '元素数触顶时 brief.truncated 必须为 true，否则调用方会误以为概要是全量');
-  assert.equal(result.brief.interactiveCount, 3, '计数本身仍是 snapshot 给的条数（上限内就是真实条数）');
-  assert.equal(JSON.stringify(result).includes('200+'), false, '不允许出现 200+ 这种半数字类型');
+  assert.equal(step.result.brief.truncated, true, '元素数触顶时 brief.truncated 必须为 true');
+  assert.equal(step.result.brief.interactiveCount, 3);
+  assert.equal(JSON.stringify(step.result.brief).includes('200+'), false, '不允许出现 200+ 这种半数字类型');
 });
 
-test('browser_open brief 里的概要不得带本机绝对路径', async () => {
+test('conductor open 步骤的 brief 不得带本机绝对路径', async () => {
   const { service } = fakeBriefService();
-  const tools = await buildToolTable(service);
-  const result = await tools.find((tool) => tool.name === 'browser_open').run({ url: 'https://a.test/', brief: true });
+  const { step } = await openStep(service, { url: 'https://a.test/', brief: true });
 
-  const serialized = JSON.stringify(result.brief);
+  const serialized = JSON.stringify(step.result.brief);
   assert.ok(!serialized.includes(sandboxRoot), `概要泄漏了本机路径：${serialized}`);
   assert.ok(serialized.includes('<path>'), '命中的路径应被替换成 <path> 占位符');
 });
 
-test('browser_open brief 用 compact 读正文（成本口径：只读一次 txt）', async () => {
+test('conductor open 步骤的 brief 用 compact 读正文（成本口径：只读一次 txt）', async () => {
   const { service, calls } = fakeBriefService();
-  const tools = await buildToolTable(service);
-  await tools.find((tool) => tool.name === 'browser_open').run({ url: 'https://a.test/', brief: true });
+  await openStep(service, { url: 'https://a.test/', brief: true });
 
   const readCalls = calls.filter(([name]) => name === 'read');
   assert.equal(readCalls.length, 1, `brief 只该读一次正文，实际 ${readCalls.length} 次`);
   assert.equal(readCalls[0][1].format, 'txt');
-  assert.equal(readCalls[0][1].compact, true, '必须要求 compact，否则正文里全是换行与多余空白');
+  assert.equal(readCalls[0][1].compact, true, '必须要求 compact');
   assert.equal(calls.filter(([name]) => name === 'snapshot').length, 1);
   assert.equal(calls.filter(([name]) => name === 'a11y').length, 1);
 });
 
-test('browser_open brief 失败时降级但不影响打开结果', async () => {
+test('conductor open 步骤的 brief 失败时降级但整步仍成功', async () => {
   const { service } = fakeBriefService({ failA11y: true });
-  const tools = await buildToolTable(service);
-  const result = await tools.find((tool) => tool.name === 'browser_open').run({ url: 'https://a.test/', brief: true });
+  const { result, step } = await openStep(service, { url: 'https://a.test/', brief: true });
 
-  assert.equal(result.ok, true, '概要失败不该把整次 open 判失败（页面其实已经开好了）');
-  assert.equal(result.ctx, 'c1');
-  assert.equal(result.brief.degraded, true, '降级要显式标记');
-  assert.deepEqual(result.brief.headings, []);
-  assert.equal(result.brief.textPreview, '');
+  assert.equal(result.ok, true, '概要失败不该把 open 这一步判失败（页面其实已经开好了）');
+  assert.equal(step.ok, true);
+  assert.equal(step.result.ctx, 'c1');
+  assert.equal(step.result.brief.degraded, true, '降级要显式标记');
+  assert.deepEqual(step.result.brief.headings, []);
+  assert.equal(step.result.brief.textPreview, '');
 });
 
-test('browser_status 的 daemon 透传重启三字段（restartCount / lastRestartAt / lastRestartReason）', async () => {
+test('status 的 daemon 透传重启三字段（restartCount / lastRestartAt / lastRestartReason）', async () => {
   // 调用方要能「当场判断是不是守护重启过」，不必自己存 startedAt 去比较；
   // 这三个字段由能力层维护，工具层只做白名单透传 —— 白名单漏一个就等于能力层白做。
   const neverRestarted = await buildToolTable({
@@ -366,7 +366,7 @@ test('browser_status 的 daemon 透传重启三字段（restartCount / lastResta
     config: { snapshot() { return { root: sandboxRoot, idleMs: 1000, maxTabs: 5, downloadDir: `${sandboxRoot}/d`, captureConsole: true, captureNetwork: true, viewport: { width: 1, height: 1 } }; } },
     async close() {},
   });
-  const fresh = await neverRestarted.find((tool) => tool.name === 'browser_status').run({ action: 'state' });
+  const fresh = await neverRestarted.find((tool) => tool.name === 'status').run({ action: 'state' });
   assert.deepEqual(Object.keys(fresh.daemon).filter((key) => key.startsWith('restart') || key.startsWith('lastRestart')).sort(), ['lastRestartAt', 'lastRestartReason', 'restartCount']);
   assert.equal(fresh.daemon.restartCount, 0, '没重启过时 restartCount 必须是 0（不是 undefined/null）');
   assert.equal(fresh.daemon.lastRestartAt, null);
@@ -378,21 +378,21 @@ test('browser_status 的 daemon 透传重启三字段（restartCount / lastResta
     config: { snapshot() { return { root: sandboxRoot, idleMs: 1000, maxTabs: 5, downloadDir: `${sandboxRoot}/d`, captureConsole: true, captureNetwork: true, viewport: { width: 1, height: 1 } }; } },
     async close() {},
   });
-  const survived = await restarted.find((tool) => tool.name === 'browser_status').run({ action: 'state' });
+  const survived = await restarted.find((tool) => tool.name === 'status').run({ action: 'state' });
   assert.equal(survived.daemon.restartCount, 2, '重启计数必须原样透传（不能被白名单吃掉）');
   assert.equal(survived.daemon.lastRestartAt, '2026-11-16T00:00:00.000Z');
   assert.equal(survived.daemon.lastRestartReason, 'crash-restart#2');
 });
 
-test('browser_status 不泄漏本机路径（下载目录只回名字）', async () => {
-  const response = await callTool('browser_status');
+test('status 不泄漏本机路径（下载目录只回名字）', async () => {
+  const response = await callTool('status');
   const text = response.result.content[0].text;
   // 判据用真实临时目录前缀：服务只要把本机路径吐出来就会命中。
-  assert.ok(!text.includes(sandboxRoot), `browser_status 泄漏了绝对路径：${text}`);
+  assert.ok(!text.includes(sandboxRoot), `status 泄漏了绝对路径：${text}`);
   assert.equal(JSON.parse(text).downloadDir, 'browser', '下载目录应只回末段名字');
 });
 
-// ── browser_observe：entry / beforeSeq / replay evaluate（契约 §2.15） ──
+// ── observe：entry / beforeSeq / replay evaluate（契约 §2.15） ──
 
 /**
  * 观测专用的假能力层：完整条目（full）与列表条目（truncated）刻意不同，
@@ -425,10 +425,10 @@ function fakeObserveService() {
   return { service, calls, full };
 }
 
-test('browser_observe action=entry：按 seq 取单条全文（不受列表截断影响）', async () => {
+test('observe action=entry：按 seq 取单条全文（不受列表截断影响）', async () => {
   const { service, calls, full } = fakeObserveService();
   const tools = await buildToolTable(service);
-  const result = await tools.find((tool) => tool.name === 'browser_observe').run({ action: 'entry', kind: 'ops', seq: 7 });
+  const result = await tools.find((tool) => tool.name === 'observe').run({ action: 'entry', kind: 'ops', seq: 7 });
 
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.deepEqual(result.entry, full, 'entry 应原样返回那一条完整内容');
@@ -436,15 +436,15 @@ test('browser_observe action=entry：按 seq 取单条全文（不受列表截�
   assert.deepEqual(calls.entry, [['ops', 7]], '应按 kind+seq 直接问能力层');
   assert.equal(calls.read.length, 0, 'entry 不需要读列表（不该多读一次文件）');
 
-  const missing = await tools.find((tool) => tool.name === 'browser_observe').run({ action: 'entry', kind: 'ops', seq: 999 });
+  const missing = await tools.find((tool) => tool.name === 'observe').run({ action: 'entry', kind: 'ops', seq: 999 });
   assert.equal(missing.ok, false);
   assert.equal(missing.error.code, 'BROWSER_TARGET_NOT_FOUND', JSON.stringify(missing.error));
 });
 
-test('browser_observe action=logs：beforeSeq 与 ctx/client 过滤透传给能力层（翻页）', async () => {
+test('observe action=logs：beforeSeq 与 ctx/client 过滤透传给能力层（翻页）', async () => {
   const { service, calls } = fakeObserveService();
   const tools = await buildToolTable(service);
-  const result = await tools.find((tool) => tool.name === 'browser_observe').run({
+  const result = await tools.find((tool) => tool.name === 'observe').run({
     action: 'logs', kind: 'ops', lines: 3, beforeSeq: 5, ctx: 'c1', client: 'cli#x',
   });
 
@@ -454,12 +454,12 @@ test('browser_observe action=logs：beforeSeq 与 ctx/client 过滤透传给能�
   assert.deepEqual(calls.read, [['ops', { lines: 3, beforeSeq: 5, ctx: 'c1', client: 'cli#x' }]], '翻页与过滤参数必须原样透传（工具层不自己过滤，避免两套口径）');
 });
 
-test('browser_observe action=replay：能重放 evaluate 条目（白名单键名与 ops action 一致）', async () => {
+test('observe action=replay：能重放 evaluate 条目（白名单键名与 ops action 一致）', async () => {
   // ops 的 action 枚举是 navigate|click|setValue|evaluate|screenshot|type|daemon（契约 §2.15 L345）——
   // 白名单必须认 evaluate；早先映射表里写成 eval，会把 evaluate 条目误判成「非白名单」。
   const { service, calls } = fakeObserveService();
   const tools = await buildToolTable(service);
-  const result = await tools.find((tool) => tool.name === 'browser_observe').run({ action: 'replay', kind: 'ops', seq: 7 });
+  const result = await tools.find((tool) => tool.name === 'observe').run({ action: 'replay', kind: 'ops', seq: 7 });
 
   assert.equal(result.ok, true, `evaluate 条目应可重放：${JSON.stringify(result)}`);
   assert.equal(result.replayed, true);
@@ -468,17 +468,162 @@ test('browser_observe action=replay：能重放 evaluate 条目（白名单键�
   assert.equal(calls.pageEvaluate[0][1].script, 'const a = 1; '.repeat(40) + 'return a;', '重放要复原记账时的入参');
 });
 
-test('browser_observe action=replay：拒绝白名单外动作时把可重放清单写进 hint', async () => {
+test('observe action=replay：拒绝白名单外动作时把可重放清单写进 hint', async () => {
   const { service } = fakeObserveService();
   const tools = await buildToolTable(service);
   // 用 screenshot 条目验证拒绝路径：改成让 entry 返回 screenshot
   service.observe.entry = async () => ({ seq: 8, action: 'screenshot', input: { format: 'png' }, ctx: 'c1' });
-  const refused = await tools.find((tool) => tool.name === 'browser_observe').run({ action: 'replay', kind: 'ops', seq: 8 });
+  const refused = await tools.find((tool) => tool.name === 'observe').run({ action: 'replay', kind: 'ops', seq: 8 });
 
   assert.equal(refused.ok, false);
   assert.equal(refused.error.code, 'BROWSER_TARGET_INVALID');
   assert.match(String(refused.error.hint ?? ''), /navigate/, `白名单应写进 hint，实际 hint=${JSON.stringify(refused.error.hint)}`);
   assert.match(String(refused.error.hint ?? ''), /evaluate/, 'hint 里要列出 evaluate（契约的 allowlist 用这个名字）');
+});
+
+// ── conductor：流程语义六条（契约 conductor 一节） ──
+
+/**
+ * conductor 专用假能力层：记录每个动作打到的 ctx/tab，并可让指定动作失败。
+ * 为什么不用真浏览器：这 6 条验的是**流程语义**（串行/停止/继续/单对象/账本/ctx 覆盖），
+ * 与页面实现无关；用假层才能精确制造「第 2 步失败但第 1 步成功」这类形状。
+ */
+function fakeConductorService({ failOn = null } = {}) {
+  const calls = [];
+  const page = {
+    async navigate(ctxRef, params) { calls.push(['navigate', ctxRef, params]); return { action: params.action ?? 'goto', url: params.url ?? '' }; },
+    async wait(ctxRef, params) { calls.push(['wait', ctxRef, params]); return { ready: true, reason: 'loaded' }; },
+    async click(ctxRef, params) {
+      calls.push(['click', ctxRef, params]);
+      if (failOn === 'click') { const error = new Error('定位不到元素'); error.code = 'BROWSER_TARGET_NOT_FOUND'; throw error; }
+      return { clicked: true };
+    },
+    async snapshot() { calls.push(['snapshot']); return { url: 'about:blank', title: 'T', elements: [], truncated: false }; },
+    async read() { calls.push(['read']); return { content: 'x', truncated: false }; },
+    async a11y() { calls.push(['a11y']); return { count: 0, nodes: [], truncated: false }; },
+  };
+  const service = {
+    sessions: { async open({ viewport } = {}) { calls.push(['open', viewport ?? null]); return { ctx: 'c9' }; }, async close() { return { ctx: 'c9', closed: true }; }, async list() { return [{ ctx: 'c9', tabs: 1, active: 't1' }]; }, async get() { return { ctx: 'c9', tabs: [], active: null }; } },
+    tabs: { async list() { return [{ tab: 't9', url: 'about:blank', title: '', active: true }]; }, async open() { return { ctx: 'c9', tab: 't9' }; }, async switch() { return { tab: 't9' }; }, async close() { return true; }, async reset() { return { ctx: 'c9', tab: 't9', tabs: [] }; } },
+    page,
+    observe: { append(kind, entry) { calls.push(['append', kind, entry]); }, async read() { return { total: 0, entries: [] }; }, async entry() { return null; }, async clear() { return { cleared: 0, kept: 0 }; } },
+    config: { snapshot() { return { root: sandboxRoot, idleMs: 1000, maxTabs: 5, downloadDir: `${sandboxRoot}/d`, captureConsole: true, captureNetwork: true, viewport: { width: 800, height: 600 } }; } },
+    async close() {},
+  };
+  return { service, calls };
+}
+
+test('conductor 多步串联：三步全成功，steps/summary/stopped 都对', async () => {
+  const { service } = fakeConductorService();
+  const tools = await buildToolTable(service);
+  const result = await tools.find((tool) => tool.name === 'conductor').run({
+    steps: [
+      { action: 'open', url: 'https://a.test/' },
+      { action: 'wait', selector: '#form' },
+      { action: 'click', target: { by: 'css', value: '#submit' } },
+    ],
+  });
+
+  assert.equal(result.ok, true, JSON.stringify(result).slice(0, 300));
+  assert.equal(result.steps.length, 3);
+  assert.equal(result.stopped, null, '全成功时 stopped 必须是 null');
+  assert.deepEqual(result.summary, { total: 3, ok: 3, failed: 0 });
+  // 取值路径变了：每步产物在 steps[i].result 里，不在顶层（这条是防「只改工具名不改路径」的）
+  assert.equal(result.steps[0].result.ctx, 'c9');
+  assert.equal(result.steps[1].result.ready, true);
+  assert.equal(result.steps[2].result.clicked, true);
+  assert.equal(result.ctx, 'c9', '最终活动上下文要带回来');
+});
+
+test('conductor 中途失败默认停下，且**已成功的步骤结果保留**', async () => {
+  const { service, calls } = fakeConductorService({ failOn: 'click' });
+  const tools = await buildToolTable(service);
+  const result = await tools.find((tool) => tool.name === 'conductor').run({
+    steps: [
+      { action: 'open', url: 'https://a.test/' },
+      { action: 'click', target: { by: 'css', value: '#nope' } },
+      { action: 'wait', selector: '#never' },
+    ],
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.stopped, 1, '停在第 2 步（0-based）');
+  assert.equal(result.steps.length, 2, '第 3 步不该执行，所以 steps 只有 2 条');
+  assert.equal(result.steps[0].ok, true, '第 1 步成功的结果必须保留（部分成功可见）');
+  assert.equal(result.steps[0].result.ctx, 'c9');
+  assert.equal(result.steps[1].ok, false);
+  assert.equal(result.steps[1].error.code, 'BROWSER_TARGET_NOT_FOUND');
+  assert.equal(result.summary.failed, 1);
+  assert.equal(calls.some(([name]) => name === 'wait'), false, '停止后第 3 步不应被执行');
+});
+
+test('conductor onError=continue：失败步跳过，后续步骤继续执行', async () => {
+  const { service, calls } = fakeConductorService({ failOn: 'click' });
+  const tools = await buildToolTable(service);
+  const result = await tools.find((tool) => tool.name === 'conductor').run({
+    onError: 'continue',
+    steps: [
+      { action: 'open', url: 'https://a.test/' },
+      { action: 'click', target: { by: 'css', value: '#nope' } },
+      { action: 'wait', selector: '#form' },
+    ],
+  });
+
+  assert.equal(result.ok, false, '有失败步就不是全成功');
+  assert.equal(result.steps.length, 3, 'continue 时三步都要有记录');
+  assert.equal(result.steps[2].ok, true, '第 3 步必须仍执行且有结果');
+  assert.equal(result.steps[2].result.ready, true);
+  assert.equal(result.summary.failed, 1);
+  assert.equal(result.summary.ok, 2);
+  assert.equal(calls.some(([name]) => name === 'wait'), true, 'continue 时第 3 步要真的跑');
+});
+
+test('conductor 的 steps 接受单个对象（等价长度 1 的数组）', async () => {
+  const { service } = fakeConductorService();
+  const tools = await buildToolTable(service);
+  const conductor = tools.find((tool) => tool.name === 'conductor');
+
+  const single = await conductor.run({ steps: { action: 'open', url: 'https://a.test/' } });
+  const arrayForm = await conductor.run({ steps: [{ action: 'open', url: 'https://a.test/' }] });
+
+  assert.equal(single.ok, true, JSON.stringify(single).slice(0, 200));
+  assert.equal(single.steps.length, 1, '单个对象应被当作长度 1 的数组');
+  assert.equal(single.steps[0].action, 'open');
+  // ms 是耗时，两次调用不可能相同 —— 比对时把它摘掉，只比结构（否则这条会因为计时抖动而随机红）
+  const shape = (steps) => steps.map(({ ms: _ms, ...rest }) => rest);
+  assert.deepEqual(shape(single.steps), shape(arrayForm.steps), '两种写法的结果结构必须一致');
+  assert.deepEqual(single.summary, arrayForm.summary);
+});
+
+test('conductor 每一步都进 ops 账本且带 index', async () => {
+  const { service, calls } = fakeConductorService();
+  const tools = await buildToolTable(service);
+  await tools.find((tool) => tool.name === 'conductor').run({
+    steps: [{ action: 'open', url: 'https://a.test/' }, { action: 'wait', selector: '#form' }],
+  });
+
+  const ledger = calls.filter(([name]) => name === 'append').map(([, kind, entry]) => ({ kind, ...entry }));
+  assert.equal(ledger.length, 2, `两步应各记一条，实际 ${ledger.length}`);
+  assert.deepEqual(ledger.map((entry) => entry.index), [0, 1], '每条都要带 index（否则看不出是第几步出的问题）');
+  assert.deepEqual(ledger.map((entry) => entry.step), ['open', 'wait']);
+  assert.ok(ledger.every((entry) => entry.action === 'conductor'), '账本动作名应为 conductor');
+  assert.ok(ledger.every((entry) => entry.kind === 'ops'));
+});
+
+test('conductor 顶层 ctx 是默认值，step 级 ctx/tab 可覆盖', async () => {
+  const { service, calls } = fakeConductorService();
+  const tools = await buildToolTable(service);
+  await tools.find((tool) => tool.name === 'conductor').run({
+    ctx: 'c-default',
+    steps: [
+      { action: 'wait', selector: '#a' },
+      { action: 'wait', selector: '#b', ctx: 'c-override', tab: 't-override' },
+    ],
+  });
+
+  const waits = calls.filter(([name]) => name === 'wait').map(([, ctxRef]) => ctxRef);
+  assert.deepEqual(waits[0], { ctx: 'c-default' }, '第一步应吃顶层默认 ctx');
+  assert.deepEqual(waits[1], { ctx: 'c-override', tab: 't-override' }, '第二步应覆盖成自己的 ctx/tab');
 });
 
 // ── 传输 ──
@@ -586,13 +731,20 @@ async function waitForConnections(shell, expected, timeoutMs = 20000) {
   const seen = [];
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const status = await toolCall(shell, 'browser_status', {});
+    const status = await toolCall(shell, 'status', { action: 'state' });
     const current = status?.daemon?.connections ?? null;
     seen.push(current);
     if (current === expected) return current;
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   throw new Error(`connections 未在 ${timeoutMs}ms 内收敛到 ${expected}，采样：${seen.join(',')}`);
+}
+
+/** 在壳里跑**单个** conductor 步骤，取出那一步的产物（返回路径是 steps[0].result，不是顶层）。 */
+async function shellStep(shell, action, args = {}) {
+  const payload = await toolCall(shell, 'conductor', { steps: { action, ...args } });
+  const step = payload?.steps?.[0] ?? null;
+  return { payload, step, result: step?.result ?? null };
 }
 
 /**
@@ -679,9 +831,9 @@ test('stdio 传输：子进程启动后能完成 initialize 握手并响应 tool
     const initialize = state.frames.find((frame) => frame.id === 1);
     const list = state.frames.find((frame) => frame.id === 2);
 
-    assert.equal(initialize.result.serverInfo.name, 'mcp-browser', '握手回 serverInfo');
+    assert.equal(initialize.result.serverInfo.name, 'browser-conductor', '握手回 serverInfo（产品名）');
     assert.equal(initialize.result.protocolVersion, '2024-11-05', '握手回协议版本');
-    assert.equal(list.result.tools.length, 16, 'tools/list 应回 16 个工具');
+    assert.equal(list.result.tools.length, 7, 'tools/list 应回 7 个工具');
   } finally {
     child.stdin.end();
     child.kill();
@@ -768,32 +920,32 @@ test('两个 MCP 壳同时连着同一守护进程时，各自上下文与 cooki
 
     try {
       // ── 壳 A：开自己的上下文并写 cookie ──
-      const openedA = await toolCall(shellA, 'browser_open', { url: origin.url });
-      assert.equal(openedA.ok, true, `壳 A 开页面失败：${JSON.stringify(openedA)}`);
-      const writtenA = await toolCall(shellA, 'browser_eval', { script: "document.cookie = 'sid=a-secret; path=/'" });
-      assert.equal(writtenA.ok, true, `壳 A 写 cookie 失败：${JSON.stringify(writtenA)}`);
-      const readA = await toolCall(shellA, 'browser_eval', { script: 'document.cookie' });
-      assert.match(String(readA.value ?? ''), /sid=a-secret/, `壳 A 自己应能读到：${JSON.stringify(readA.value)}`);
+      const openedA = await shellStep(shellA, 'open', { url: origin.url });
+      assert.equal(openedA.payload.ok, true, `壳 A 开页面失败：${JSON.stringify(openedA.payload)}`);
+      const writtenA = await shellStep(shellA, 'eval', { script: "document.cookie = 'sid=a-secret; path=/'" });
+      assert.equal(writtenA.payload.ok, true, `壳 A 写 cookie 失败：${JSON.stringify(writtenA.payload)}`);
+      const readA = await shellStep(shellA, 'eval', { script: 'document.cookie' });
+      assert.match(String(readA.result?.value ?? ''), /sid=a-secret/, `壳 A 自己应能读到：${JSON.stringify(readA.result?.value)}`);
 
       // ── 壳 B：开自己的上下文，读不到 A 的 cookie ──
-      const openedB = await toolCall(shellB, 'browser_open', { url: origin.url });
-      assert.equal(openedB.ok, true, `壳 B 开页面失败：${JSON.stringify(openedB)}`);
-      const readB = await toolCall(shellB, 'browser_eval', { script: 'document.cookie' });
-      assert.equal(String(readB.value ?? ''), '', `壳 B 不该看到壳 A 的 cookie，实际：${JSON.stringify(readB.value)}`);
+      const openedB = await shellStep(shellB, 'open', { url: origin.url });
+      assert.equal(openedB.payload.ok, true, `壳 B 开页面失败：${JSON.stringify(openedB.payload)}`);
+      const readB = await shellStep(shellB, 'eval', { script: 'document.cookie' });
+      assert.equal(String(readB.result?.value ?? ''), '', `壳 B 不该看到壳 A 的 cookie，实际：${JSON.stringify(readB.result?.value)}`);
 
       // ── 反向：B 写自己的，A 仍只见自己的 ──
-      const writtenB = await toolCall(shellB, 'browser_eval', { script: "document.cookie = 'sid=b-secret; path=/'" });
-      assert.equal(writtenB.ok, true, `壳 B 写 cookie 失败：${JSON.stringify(writtenB)}`);
-      const readB2 = await toolCall(shellB, 'browser_eval', { script: 'document.cookie' });
-      assert.match(String(readB2.value ?? ''), /sid=b-secret/, '壳 B 应读到自己的 cookie');
-      const readA2 = await toolCall(shellA, 'browser_eval', { script: 'document.cookie' });
-      assert.match(String(readA2.value ?? ''), /sid=a-secret/, `壳 A 仍应看到自己的 cookie：${JSON.stringify(readA2.value)}`);
-      assert.ok(!String(readA2.value ?? '').includes('b-secret'), `壳 A 不该看到壳 B 的 cookie：${JSON.stringify(readA2.value)}`);
+      const writtenB = await shellStep(shellB, 'eval', { script: "document.cookie = 'sid=b-secret; path=/'" });
+      assert.equal(writtenB.payload.ok, true, `壳 B 写 cookie 失败：${JSON.stringify(writtenB.payload)}`);
+      const readB2 = await shellStep(shellB, 'eval', { script: 'document.cookie' });
+      assert.match(String(readB2.result?.value ?? ''), /sid=b-secret/, '壳 B 应读到自己的 cookie');
+      const readA2 = await shellStep(shellA, 'eval', { script: 'document.cookie' });
+      assert.match(String(readA2.result?.value ?? ''), /sid=a-secret/, `壳 A 仍应看到自己的 cookie：${JSON.stringify(readA2.result?.value)}`);
+      assert.ok(!String(readA2.result?.value ?? '').includes('b-secret'), `壳 A 不该看到壳 B 的 cookie：${JSON.stringify(readA2.result?.value)}`);
 
       // ── 连接计数：两个壳各占一条 = 2（最终一致，必须轮询）──
       await waitForConnections(shellA, 2, 40_000);
       await waitForConnections(shellB, 2, 40_000);
-      const both = await toolCall(shellB, 'browser_status', { action: 'state' });
+      const both = await toolCall(shellB, 'status', { action: 'state' });
       assert.equal(both.daemon.connections, 2, '两个壳各持一条 CDP 连接，应为 2');
 
       // ── 关掉 A，B 看到的计数回落到 1 ──
@@ -809,7 +961,7 @@ test('两个 MCP 壳同时连着同一守护进程时，各自上下文与 cooki
     }
   });
 });
-test('browser_status 的 connections 计数能反映两个壳各自的连接数', async (t) => {
+test('status 的 connections 计数能反映两个壳各自的连接数', async (t) => {
   if (!(await detectKernelOrSkip(t))) return;
   await retryOnTransport(async () => {
   // 两个壳必须共用同一个 root 才会连到同一个守护进程（守护靠 root 下的状态文件被发现）。
@@ -818,19 +970,19 @@ test('browser_status 的 connections 计数能反映两个壳各自的连接数'
   const shellB = spawnShell({ root, tag: 'B' });
 
   try {
-    const openedA = await toolCall(shellA, 'browser_open', {});
-    const unavailable = kernelUnavailableReason(openedA);
+    const openedA = await shellStep(shellA, 'open', {});
+    const unavailable = kernelUnavailableReason(openedA.payload);
     if (unavailable) {
       t.skip(unavailable);
       return;
     }
-    assert.equal(openedA.ok, true, `A 开上下文失败：${JSON.stringify(openedA)}`);
+    assert.equal(openedA.payload.ok, true, `A 开上下文失败：${JSON.stringify(openedA.payload)}`);
     // 只开会话未必建立 CDP 连接；真驱动一次（refresh）才会连上代理。
-    await toolCall(shellA, 'browser_navigate', { action: 'refresh' });
+    await shellStep(shellA, 'navigate', { action: 'refresh' });
 
-    const openedB = await toolCall(shellB, 'browser_open', {});
-    assert.equal(openedB.ok, true, `B 开上下文失败：${JSON.stringify(openedB)}`);
-    await toolCall(shellB, 'browser_navigate', { action: 'refresh' });
+    const openedB = await shellStep(shellB, 'open', {});
+    assert.equal(openedB.payload.ok, true, `B 开上下文失败：${JSON.stringify(openedB.payload)}`);
+    await shellStep(shellB, 'navigate', { action: 'refresh' });
 
     const connections = await waitForConnections(shellA, 2, 40_000);
     assert.equal(connections, 2, '两个壳各持有一个 CDP 连接，计数应为 2');
@@ -849,14 +1001,14 @@ test('MCP 壳退出后守护进程的 connections 计数回落（不残留计数
   const solo = spawnShell({ root, tag: 'solo' });
 
   try {
-    const opened = await toolCall(solo, 'browser_open', {});
-    const unavailable = kernelUnavailableReason(opened);
+    const opened = await shellStep(solo, 'open', {});
+    const unavailable = kernelUnavailableReason(opened.payload);
     if (unavailable) {
       t.skip(unavailable);
       return;
     }
-    assert.equal(opened.ok, true, `开上下文失败：${JSON.stringify(opened)}`);
-    await toolCall(solo, 'browser_navigate', { action: 'refresh' });
+    assert.equal(opened.payload.ok, true, `开上下文失败：${JSON.stringify(opened.payload)}`);
+    await shellStep(solo, 'navigate', { action: 'refresh' });
     // 先确认一个壳时确实有 1 个连接，否则「回落到 0」这条就没意义。
     assert.equal(await waitForConnections(solo, 1), 1, '单壳时应为 1 个连接');
   } finally {
@@ -864,7 +1016,7 @@ test('MCP 壳退出后守护进程的 connections 计数回落（不残留计数
     await stopDaemonFor(root);
   }
 
-  // 壳已真退出：用一个新壳读状态（browser_status 只读状态文件，不建立 CDP 连接，所以不会把自己算进去）。
+  // 壳已真退出：用一个新壳读状态（status 只读状态文件，不建立 CDP 连接，所以不会把自己算进去）。
   const probe = spawnShell({ root, tag: 'probe' });
   try {
     const after = await waitForConnections(probe, 0, 40_000);

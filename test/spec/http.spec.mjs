@@ -335,13 +335,14 @@ test('DELETE /api/v1/contexts/{ctx} 关闭上下文后，该 ctx 的 cookie 不�
     // A：开上下文 → 导到真实 origin（cookie 必须挂在 http(s) origin 上；about:blank 是 opaque origin，写不进去）
     const ctxA = await postJson(`${base}/api/v1/contexts`, auth, {});
     assert.equal(ctxA.ok, true, `POST /contexts 失败：${JSON.stringify(ctxA)}`);
-    const navA = await mcpTool(base, auth, 'browser_navigate', { ctx: ctxA.ctx, url: origin.url });
+    const navA = await mcpTool(base, auth, 'conductor', { ctx: ctxA.ctx, steps: { action: 'navigate', url: origin.url } });
     assert.equal(navA.ok, true, `A 导航失败：${JSON.stringify(navA)}`);
+    assert.equal(navA.steps[0].result.url, origin.url, '导航结果在 steps[0].result 里');
 
-    const written = await mcpTool(base, auth, 'browser_eval', { ctx: ctxA.ctx, script: "document.cookie = 'sid=secret-a; path=/'" });
+    const written = await mcpTool(base, auth, 'conductor', { ctx: ctxA.ctx, steps: { action: 'eval', script: "document.cookie = 'sid=secret-a; path=/'" } });
     assert.equal(written.ok, true, `写 cookie 失败：${JSON.stringify(written)}`);
-    const readA = await mcpTool(base, auth, 'browser_eval', { ctx: ctxA.ctx, script: 'document.cookie' });
-    assert.match(String(readA.value ?? ''), /sid=secret-a/, `A 里写入没生效，后续断言就没有意义：${JSON.stringify(readA.value)}`);
+    const readA = await mcpTool(base, auth, 'conductor', { ctx: ctxA.ctx, steps: { action: 'eval', script: 'document.cookie' } });
+    assert.match(String(readA.steps[0].result.value ?? ''), /sid=secret-a/, `A 里写入没生效，后续断言就没有意义：${JSON.stringify(readA.steps[0].result.value)}`);
 
     // 关掉 A：cookie 随上下文一起丢（契约 §2.12 reset_context / §2.16）
     const deleted = await fetch(`${base}/api/v1/contexts/${ctxA.ctx}`, { method: 'DELETE', headers: auth });
@@ -351,11 +352,11 @@ test('DELETE /api/v1/contexts/{ctx} 关闭上下文后，该 ctx 的 cookie 不�
     const ctxB = await postJson(`${base}/api/v1/contexts`, auth, {});
     assert.equal(ctxB.ok, true, `第二次 POST /contexts 失败：${JSON.stringify(ctxB)}`);
     assert.notEqual(ctxB.ctx, ctxA.ctx, '删掉 A 之后应拿到新的 ctx id，而不是复用');
-    const navB = await mcpTool(base, auth, 'browser_navigate', { ctx: ctxB.ctx, url: origin.url });
+    const navB = await mcpTool(base, auth, 'conductor', { ctx: ctxB.ctx, steps: { action: 'navigate', url: origin.url } });
     assert.equal(navB.ok, true, `B 导航失败：${JSON.stringify(navB)}`);
 
-    const readB = await mcpTool(base, auth, 'browser_eval', { ctx: ctxB.ctx, script: 'document.cookie' });
-    assert.equal(String(readB.value ?? ''), '', `新上下文不该看到 A 的 cookie，实际读到：${JSON.stringify(readB.value)}`);
+    const readB = await mcpTool(base, auth, 'conductor', { ctx: ctxB.ctx, steps: { action: 'eval', script: 'document.cookie' } });
+    assert.equal(String(readB.steps[0].result.value ?? ''), '', `新上下文不该看到 A 的 cookie，实际读到：${JSON.stringify(readB.steps[0].result.value)}`);
   } finally {
     await origin.close();
     await harness.close();
@@ -554,7 +555,7 @@ test('--http 模式的 MCP 与 HTTP 面共用同一认证与调用路径（同�
     const noToken = await fetch(`${base}/api/v1/mcp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
     assert.equal(noToken.status, 401, 'MCP 面也必须走同一认证');
 
-    const withToken = await fetch(`${base}/api/v1/mcp`, { method: 'POST', headers: { ...AUTH, 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'browser_click', arguments: {} } }) });
+    const withToken = await fetch(`${base}/api/v1/mcp`, { method: 'POST', headers: { ...AUTH, 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'conductor', arguments: { steps: { action: 'click' } } } }) });
     const body = await withToken.json();
     // 同一个工具、同一个错误码：说明两侧走的是同一条调用路径，不是两套实现。
     assert.equal(body.result.isError, true);
@@ -572,7 +573,7 @@ test('同一进程同时服务 MCP 与 HTTP 时，两侧看到的 state 一致�
     const viaMcp = await (await fetch(`${base}/api/v1/mcp`, {
       method: 'POST',
       headers: { ...AUTH, 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'browser_status', arguments: {} } }),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'status', arguments: {} } }),
     })).json();
     const statusPayload = JSON.parse(viaMcp.result.content[0].text);
 

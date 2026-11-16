@@ -311,21 +311,49 @@ test('setValue {checked:false} 取消勾选（原 clearField 取消勾选）', n
   });
 });
 
-test('browser_open brief:true 在真页面上给出真实概要（L3）', needsBrowser, async () => {
+test('conductor 的 open 步骤 brief:true 在真页面上给出真实概要（L3）', needsBrowser, async () => {
   // brief 是工具层的能力（不在 service 门面上），所以这里走工具表跑真页面。
+  // 注意取值路径：单步流程的产物在 steps[0].result 里，不在顶层。
   const tools = await buildToolTable(harness.service);
-  const opened = await tools.find((tool) => tool.name === 'browser_open').run({ url: `${harness.origin}/`, brief: true });
+  const opened = await tools.find((tool) => tool.name === 'conductor').run({ steps: { action: 'open', url: `${harness.origin}/`, brief: true } });
+  const step = opened.steps?.[0];
   try {
-    assert.equal(opened.ok, true, JSON.stringify(opened));
-    assert.equal(typeof opened.brief.interactiveCount, 'number');
-    assert.ok(opened.brief.interactiveCount > 0, `真页面上应有可交互元素，实际 ${opened.brief.interactiveCount}`);
-    assert.ok(opened.brief.headings.includes('标题'), `headings 应含页面 h1，实际 ${JSON.stringify(opened.brief.headings)}`);
-    assert.ok(opened.brief.headings.length <= 3);
-    assert.ok(opened.brief.textPreview.includes('点击我'), `textPreview 应含正文，实际 ${JSON.stringify(opened.brief.textPreview.slice(0, 60))}`);
-    assert.ok(Array.from(opened.brief.textPreview).length <= 200, 'textPreview 不得超过 200 字');
-    assert.ok(!JSON.stringify(opened.brief).includes(harness.root), '概要不得带本机路径');
+    assert.equal(opened.ok, true, JSON.stringify(opened).slice(0, 240));
+    assert.equal(step.ok, true);
+    const brief = step.result.brief;
+    assert.equal(typeof brief.interactiveCount, 'number');
+    assert.ok(brief.interactiveCount > 0, `真页面上应有可交互元素，实际 ${brief.interactiveCount}`);
+    assert.ok(brief.headings.includes('标题'), `headings 应含页面 h1，实际 ${JSON.stringify(brief.headings)}`);
+    assert.ok(brief.headings.length <= 3);
+    assert.ok(brief.textPreview.includes('点击我'), `textPreview 应含正文，实际 ${JSON.stringify(brief.textPreview.slice(0, 60))}`);
+    assert.ok(Array.from(brief.textPreview).length <= 200, 'textPreview 不得超过 200 字');
+    assert.ok(!JSON.stringify(brief).includes(harness.root), '概要不得带本机路径');
   } finally {
-    await harness.service.sessions.close(opened.ctx).catch(() => {});
+    await harness.service.sessions.close(step.result.ctx).catch(() => {});
+  }
+});
+
+test('conductor 在真页面上串三步（open → wait → click）并保留每步结果（L3）', needsBrowser, async () => {
+  const tools = await buildToolTable(harness.service);
+  const origin = harness.origin;
+  const result = await tools.find((tool) => tool.name === 'conductor').run({
+    steps: [
+      { action: 'open', url: `${origin}/` },
+      { action: 'wait', selector: '#btn', loaded: true },
+      { action: 'click', target: { by: 'text', value: '点击我' } },
+    ],
+  });
+  const ctxId = result.steps?.[0]?.result?.ctx;
+  try {
+    assert.equal(result.ok, true, JSON.stringify(result).slice(0, 300));
+    assert.equal(result.steps.length, 3);
+    assert.equal(result.stopped, null);
+    assert.deepEqual(result.summary, { total: 3, ok: 3, failed: 0 });
+    // 真页面行为：click 步骤真的触发了 onclick
+    const head = await harness.service.page.evaluate({ ctx: ctxId }, { script: "document.getElementById('head').textContent" });
+    assert.equal(head.value, '已点击', '第三步 click 应真的点到按钮并触发页面行为');
+  } finally {
+    if (ctxId) await harness.service.sessions.close(ctxId).catch(() => {});
   }
 });
 
@@ -1024,7 +1052,7 @@ test('标签上限报错文案带上限与现有标签的 URL（原文案断言�
 test('真守护：杀掉内核后 restartCount 增加且 lastRestartReason 形如 crash-restart#N', { ...needsBrowser, timeout: 120_000 }, async () => {
   // 这条只断言「键存在」是不够的 —— 必须证明值真的变了，否则白名单通了但能力层没记账也看不出来。
   const tools = await buildToolTable(harness.service);
-  const statusTool = tools.find((tool) => tool.name === 'browser_status');
+  const statusTool = tools.find((tool) => tool.name === 'status');
 
   const before = await statusTool.run({ action: 'state' });
   assert.equal(typeof before.daemon.restartCount, 'number', 'restartCount 必须是数字');
@@ -1140,7 +1168,7 @@ test('replay 重放 navigate：真执行导航；非白名单动作报 TARGET_IN
     assert.ok(navEntry && shotEntry, `历史里应有 navigate/screenshot：${JSON.stringify(history.map((item) => item.action))}`);
 
     const tools = await buildToolTable(service);
-    const observe = tools.find((tool) => tool.name === 'browser_observe');
+    const observe = tools.find((tool) => tool.name === 'observe');
 
     // 先离开目标页，再重放，才能证明"真的导航了"
     await api.navigate({ ctx }, { action: 'goto', url: `${origin}/` });
@@ -1162,9 +1190,9 @@ test('replay 重放 navigate：真执行导航；非白名单动作报 TARGET_IN
 });
 
 test('改分辨率立刻作用到已打开的页面', needsBrowser, async () => {
-  // 走工具面：setViewport 是 browser_status 的 action（不是 sessions 的方法）
+  // 走工具面：setViewport 是 status 的 action（不是 sessions 的方法）
   const tools = await buildToolTable(harness.service);
-  const statusTool = tools.find((tool) => tool.name === 'browser_status');
+  const statusTool = tools.find((tool) => tool.name === 'status');
   await withPage(async ({ ctx }) => {
     const changed = await statusTool.run({ action: 'setViewport', width: 900, height: 700, ctx });
     assert.equal(changed.ok, true, JSON.stringify(changed));
@@ -1177,7 +1205,7 @@ test('改分辨率立刻作用到已打开的页面', needsBrowser, async () => 
 
 test('新会话沿用改过的分辨率（设置被记住）', needsBrowser, async () => {
   const tools = await buildToolTable(harness.service);
-  const statusTool = tools.find((tool) => tool.name === 'browser_status');
+  const statusTool = tools.find((tool) => tool.name === 'status');
   await withPage(async ({ ctx, service }) => {
     const changed = await statusTool.run({ action: 'setViewport', width: 880, height: 660, ctx });
     assert.equal(changed.ok, true, JSON.stringify(changed));
@@ -1193,7 +1221,7 @@ test('新会话沿用改过的分辨率（设置被记住）', needsBrowser, asy
 
 test('越界分辨率被夹到下限 640×360', needsBrowser, async () => {
   const tools = await buildToolTable(harness.service);
-  const statusTool = tools.find((tool) => tool.name === 'browser_status');
+  const statusTool = tools.find((tool) => tool.name === 'status');
   await withPage(async ({ ctx }) => {
     const clamped = await statusTool.run({ action: 'setViewport', width: 200, height: 100, ctx });
     assert.equal(clamped.ok, true, JSON.stringify(clamped));

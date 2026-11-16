@@ -58,7 +58,7 @@ export async function createService({ config, log })   // 幂等：重复调用�
   daemon:  { ensure(), status(), stop() },
   sessions:{ open({ viewport? }), close(ctxId), list(), get(ctxId) },
   tabs:    { list(ctxId), open(ctxId), switch(ctxId, tabId), close(ctxId, tabId), reset(ctxId) },
-  page:    { navigate, snapshot, a11y, read, click, type, setValue, eval, wait, challenge, input, screenshot, download },
+  page:    { navigate, snapshot, a11y, read, click, type, setValue, selectOption, eval, wait, challenge, input, screenshot, download, setViewport },
   observe: { append(kind, entry), read(kind, { lines, beforeSeq, ctx, client }), entry(kind, seq), clear(kind, { keep }) },
   history: { list(ctxId, { limit }) },   // → Array<ops entry>，按 seq 升序；数据来自 ops 按 ctx 过滤，**不另建存储**
   auth:    { exportCookies(ctxId, { path }), importCookies({ path, ctxId, url }) },
@@ -94,6 +94,8 @@ export async function createService({ config, log })   // 幂等：重复调用�
 | `challenge` | 人机校验检测 | **本次新增** |
 | `input` | 原始输入转发（down/up/move/wheel/text/key） | **本次新增**，供 HTTP `.../input` 路由；内部等价 CDP `Input.dispatch*` |
 | `screenshot` | 单帧截图 | 见 §2.3 返回形状 |
+| `setViewport(ctxRef, { width, height })` | 改分辨率并写回共享配置（新上下文沿用） | 夹取宽 320–1920 / 高 240–1200，低于 640×360 兜底；**上下界越界都标 `clamped: true`**；常量集中在 `lib/core/session/viewport.mjs` |
+| `selectOption` | `<select>` 选项选择（`value` / `label`，value 优先） | 匹配不到带 `context.availableOptions`；多选返回数组 |
 | `download` | 下载并落盘 | 只能写进配置的下载目录 |
 
 ### 2.3 返回结构（定死，单字段名，不做兼容窄化）

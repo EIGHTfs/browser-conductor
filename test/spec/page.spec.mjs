@@ -1050,9 +1050,159 @@ test('真守护：杀掉内核后 restartCount 增加且 lastRestartReason 形�
 
 // ══════════════════════════════ 保留 todo：本阶段没有的能力（写明原因） ══════════════════════════════
 
-test.todo('selectOption by text —— 未实现：core 的 setValue 对 <select> 只按 value 赋值，不支持「可见文本 / 序号」（契约 2.10 要求三种形态）');
-test.todo('history 记录 seq/action/at —— 未实现：core 门面没有历史账本（观测 ops 流里有记录，但没有 service 方法暴露）');
-test.todo('replay 重放 navigate —— 未实现：依赖上一条的历史账本；工具层 replay 目前读的是 ops 日志，不是会话级历史');
-test.todo('改分辨率立刻作用到已打开的页面 —— 未实现：core 门面没有 setViewport（sessions.open 只接受初始 viewport）');
-test.todo('新会话沿用改过的分辨率（设置被记住）—— 未实现：同上，没有「记住新分辨率」的入口');
-test.todo('越界分辨率被夹到下限 640×360 —— 未实现：改分辨率入口不存在，夹取逻辑无从触发');
+test('selectOption by text：value / label（可见文本）/ 多选数组，找不到时给可选项', needsBrowser, async () => {
+  // 契约 2.10：<select> 支持 value、可见文本、多选数组三种形态
+  await withPage(async ({ ctx }) => {
+    const api = page(ctx);
+
+    const byValue = await api.setValue({ ctx }, { target: { by: 'css', value: '#pick' }, value: 'b' });
+    assert.equal(byValue.method, 'selectOption');
+    assert.deepEqual(byValue.selected, { value: 'b', label: '乙' });
+
+    // 按可见文本（中文 label）选中：value 应为 a
+    const byLabel = await api.setValue({ ctx }, { target: { by: 'css', value: '#pick' }, label: '甲' });
+    assert.equal(byLabel.method, 'selectOption');
+    assert.deepEqual(byLabel.selected, { value: 'a', label: '甲' });
+
+    // 优先级：value 与 label 同时给 → 以 value 为准（契约 §2.10）
+    const priority = await api.setValue({ ctx }, { target: { by: 'css', value: '#pick' }, value: 'b', label: '甲' });
+    assert.equal(priority.method, 'selectOption');
+    assert.equal(priority.selected.value, 'b', `value 与 label 同时给时应以 value 为准，实际 ${JSON.stringify(priority.selected)}`);
+
+    // 多选：传数组
+    await api.evaluate({ ctx }, {
+      script: `const s = document.createElement('select'); s.id = 'multi'; s.multiple = true; s.innerHTML = '<option value="x">X</option><option value="y">Y</option><option value="z">Z</option>'; document.body.appendChild(s); return 1;`,
+    });
+    const multi = await api.setValue({ ctx }, { target: { by: 'css', value: '#multi' }, value: ['x', 'z'] });
+    assert.equal(multi.method, 'selectOption');
+    const picked = (Array.isArray(multi.selected) ? multi.selected : [multi.selected]).map((item) => item.value).sort();
+    assert.deepEqual(picked, ['x', 'z']);
+
+    // 匹配不到：报 TARGET_NOT_FOUND，并告诉调用方有哪些选项
+    await assert.rejects(
+      () => api.setValue({ ctx }, { target: { by: 'css', value: '#pick' }, label: '不存在的选项' }),
+      (error) => {
+        assert.equal(error.code, 'BROWSER_TARGET_NOT_FOUND', `错误码不对：${error.code}`);
+        assert.ok(Array.isArray(error.context?.availableOptions), '必须带 availableOptions');
+        assert.ok(error.context.availableOptions.length >= 2, `可选项应至少 2 个，实际 ${JSON.stringify(error.context.availableOptions)}`);
+        return true;
+      },
+    );
+  });
+});
+
+test('history 记录 seq/action/at：来自 ops 账本、按 ctx 过滤、limit 生效', needsBrowser, async () => {
+  await withPage(async ({ ctx, service }) => {
+    const api = page(ctx);
+    await api.snapshot({ ctx }, {});
+    await api.click({ ctx }, { target: { by: 'css', value: '#btn' } });
+    await api.evaluate({ ctx }, { script: 'return 1;' });
+
+    const list = await service.history.list(ctx, { limit: 50 });
+    assert.ok(list.length >= 3, `至少 3 条记录，实际 ${list.length}`);
+    const seqs = list.map((item) => item.seq);
+    assert.deepEqual(seqs, [...seqs].sort((left, right) => left - right), `seq 必须升序：${JSON.stringify(seqs)}`);
+    for (const item of list) {
+      // 契约：ops 条目的 at 是 ISO 时间字符串（不是时间戳数字）
+      assert.equal(typeof item.at, 'string', `at 应是 ISO 字符串，实际 ${typeof item.at}`);
+      assert.ok(Number.isFinite(Date.parse(item.at)), `at 应可解析，实际 ${item.at}`);
+      assert.equal(typeof item.action, 'string');
+      assert.ok('input' in item || 'result' in item, '历史条目应带入参或结果摘要');
+    }
+    const limited = await service.history.list(ctx, { limit: 2 });
+    assert.equal(limited.length, 2, 'limit 必须生效');
+    assert.deepEqual(limited.map((item) => item.seq), seqs.slice(-2), 'limit 取的是最新 N 条且仍升序');
+
+    // 严格的 ctx 归属：每条都必须是本 ctx，且 daemon 事件（无 ctx）不进 ctx 维度历史
+    assert.ok(list.every((item) => item.ctx === ctx), `history 不得混入其他 ctx：${JSON.stringify(list.map((item) => item.ctx))}`);
+    assert.ok(list.every((item) => item.action !== 'daemon'), 'daemon 事件不属于某个上下文的历史');
+
+    // 另一个 ctx 自己的历史里也只有它自己
+    const other = await service.sessions.open({});
+    try {
+      const rows = await service.history.list(other.ctx, { limit: 5 });
+      assert.ok(rows.every((row) => row.ctx === other.ctx), `新 ctx 的历史不得混入别人的记录：${JSON.stringify(rows.map((row) => row.ctx))}`);
+    } finally {
+      await service.sessions.close(other.ctx).catch(() => {});
+    }
+  });
+});
+
+test('replay 重放 navigate：真执行导航；非白名单动作报 TARGET_INVALID', needsBrowser, async () => {
+  await withPage(async ({ ctx, service, origin }) => {
+    const api = page(ctx);
+    // 先制造一条 navigate 与一条 screenshot 的历史
+    await api.navigate({ ctx }, { action: 'goto', url: `${origin}/next` });
+    await api.screenshot({ ctx }, { format: 'png' });
+    const history = await service.history.list(ctx, { limit: 50 });
+    const navEntry = history.find((item) => item.action === 'navigate' && item.result?.url?.endsWith('/next'));
+    const shotEntry = history.find((item) => item.action === 'screenshot');
+    assert.ok(navEntry && shotEntry, `历史里应有 navigate/screenshot：${JSON.stringify(history.map((item) => item.action))}`);
+
+    const tools = await buildToolTable(service);
+    const observe = tools.find((tool) => tool.name === 'browser_observe');
+
+    // 先离开目标页，再重放，才能证明"真的导航了"
+    await api.navigate({ ctx }, { action: 'goto', url: `${origin}/` });
+    const replayed = await observe.run({ action: 'replay', seq: navEntry.seq, ctx });
+    assert.equal(replayed.ok, true, JSON.stringify(replayed));
+    assert.equal(replayed.replayed, true);
+    assert.equal(replayed.action, 'navigate');
+    const nowUrl = await api.evaluate({ ctx }, { script: 'return location.pathname;' });
+    assert.equal(nowUrl.value, '/next', `重放后应回到历史里的地址，实际 ${nowUrl.value}`);
+
+    // 白名单外的动作（screenshot）拒绝重放，并说明哪些可重放
+    const refused = await observe.run({ action: 'replay', seq: shotEntry.seq, ctx });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.error.code, 'BROWSER_TARGET_INVALID', JSON.stringify(refused.error));
+    // 契约：可重放动作清单放在 hint 里
+    assert.ok(typeof refused.error.hint === 'string' && refused.error.hint.length > 0, '必须给 hint 说明允许哪些动作');
+    assert.match(refused.error.hint, /navigate|click|type|evaluate/, `hint 应列出可重放动作，实际：${refused.error.hint}`);
+  });
+});
+
+test('改分辨率立刻作用到已打开的页面', needsBrowser, async () => {
+  // 走工具面：setViewport 是 browser_status 的 action（不是 sessions 的方法）
+  const tools = await buildToolTable(harness.service);
+  const statusTool = tools.find((tool) => tool.name === 'browser_status');
+  await withPage(async ({ ctx }) => {
+    const changed = await statusTool.run({ action: 'setViewport', width: 900, height: 700, ctx });
+    assert.equal(changed.ok, true, JSON.stringify(changed));
+    assert.deepEqual(changed.viewport, { width: 900, height: 700 });
+    assert.equal(changed.clamped, false);
+    const inner = await page(ctx).evaluate({ ctx }, { script: 'return [window.innerWidth, window.innerHeight];' });
+    assert.deepEqual(inner.value, [900, 700], `已打开页面应立即生效，实际 ${JSON.stringify(inner.value)}`);
+  });
+});
+
+test('新会话沿用改过的分辨率（设置被记住）', needsBrowser, async () => {
+  const tools = await buildToolTable(harness.service);
+  const statusTool = tools.find((tool) => tool.name === 'browser_status');
+  await withPage(async ({ ctx, service }) => {
+    const changed = await statusTool.run({ action: 'setViewport', width: 880, height: 660, ctx });
+    assert.equal(changed.ok, true, JSON.stringify(changed));
+    const fresh = await service.sessions.open({});
+    try {
+      const inner = await page(fresh.ctx).evaluate({ ctx: fresh.ctx }, { script: 'return [window.innerWidth, window.innerHeight];' });
+      assert.deepEqual(inner.value, [880, 660], `新上下文应沿用改过的分辨率，实际 ${JSON.stringify(inner.value)}`);
+    } finally {
+      await service.sessions.close(fresh.ctx).catch(() => {});
+    }
+  });
+});
+
+test('越界分辨率被夹到下限 640×360', needsBrowser, async () => {
+  const tools = await buildToolTable(harness.service);
+  const statusTool = tools.find((tool) => tool.name === 'browser_status');
+  await withPage(async ({ ctx }) => {
+    const clamped = await statusTool.run({ action: 'setViewport', width: 200, height: 100, ctx });
+    assert.equal(clamped.ok, true, JSON.stringify(clamped));
+    assert.equal(clamped.clamped, true, '越界必须标 clamped:true');
+    assert.deepEqual(clamped.viewport, { width: 640, height: 360 }, `应夹到 640×360，实际 ${JSON.stringify(clamped.viewport)}`);
+    // 上界越界同样要标 clamped（契约已补：上下界越界都置 true）
+    const upper = await statusTool.run({ action: 'setViewport', width: 9999, height: 9999, ctx });
+    assert.equal(upper.viewport.width, 1920, '宽度上限 1920');
+    assert.equal(upper.viewport.height, 1200, '高度上限 1200');
+    assert.equal(upper.clamped, true);
+  });
+});

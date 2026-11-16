@@ -11,6 +11,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -391,6 +392,95 @@ test('browser_status 不泄漏本机路径（下载目录只回名字）', async
   assert.equal(JSON.parse(text).downloadDir, 'browser', '下载目录应只回末段名字');
 });
 
+// ── browser_observe：entry / beforeSeq / replay evaluate（契约 §2.15） ──
+
+/**
+ * 观测专用的假能力层：完整条目（full）与列表条目（truncated）刻意不同，
+ * 用来证明 action=entry 取的是**全文**而不是列表里那份被截断的。
+ */
+function fakeObserveService() {
+  const calls = { read: [], entry: [], pageEvaluate: [], history: [] };
+  const fullScript = 'const a = 1; '.repeat(40) + 'return a;';
+  const full = { seq: 7, at: '2026-11-16T00:00:00.000Z', action: 'evaluate', ms: 3, ok: true, ctx: 'c1', tab: 't1', client: 'cli#x', input: { script: fullScript, scriptLength: fullScript.length } };
+  const service = {
+    observe: {
+      async append() {},
+      async read(kind, options) {
+        calls.read.push([kind, options]);
+        return { total: 42, entries: [{ seq: 3, action: 'click' }, { seq: 4, action: 'evaluate' }] };
+      },
+      async entry(kind, seq) {
+        calls.entry.push([kind, seq]);
+        return seq === 7 ? full : null;
+      },
+      async clear(kind, options) { return { cleared: 1, kept: options?.keep ?? 0 }; },
+    },
+    history: { async list(ctxId, options) { calls.history.push([ctxId, options]); return [{ seq: 1, action: 'navigate' }]; } },
+    page: {
+      async evaluate(ctxRef, params) { calls.pageEvaluate.push([ctxRef, params]); return { value: params.script === '1+1' ? 2 : 0 }; },
+      async navigate(ctxRef, params) { calls.pageEvaluate.push([ctxRef, params]); return { url: params.url ?? '', title: 'T' }; },
+    },
+    async close() {},
+  };
+  return { service, calls, full };
+}
+
+test('browser_observe action=entry：按 seq 取单条全文（不受列表截断影响）', async () => {
+  const { service, calls, full } = fakeObserveService();
+  const tools = await buildToolTable(service);
+  const result = await tools.find((tool) => tool.name === 'browser_observe').run({ action: 'entry', kind: 'ops', seq: 7 });
+
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(result.entry, full, 'entry 应原样返回那一条完整内容');
+  assert.equal(result.entry.input.script.length, full.input.script.length, '取到的必须是全文，不是列表里的截断版');
+  assert.deepEqual(calls.entry, [['ops', 7]], '应按 kind+seq 直接问能力层');
+  assert.equal(calls.read.length, 0, 'entry 不需要读列表（不该多读一次文件）');
+
+  const missing = await tools.find((tool) => tool.name === 'browser_observe').run({ action: 'entry', kind: 'ops', seq: 999 });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error.code, 'BROWSER_TARGET_NOT_FOUND', JSON.stringify(missing.error));
+});
+
+test('browser_observe action=logs：beforeSeq 与 ctx/client 过滤透传给能力层（翻页）', async () => {
+  const { service, calls } = fakeObserveService();
+  const tools = await buildToolTable(service);
+  const result = await tools.find((tool) => tool.name === 'browser_observe').run({
+    action: 'logs', kind: 'ops', lines: 3, beforeSeq: 5, ctx: 'c1', client: 'cli#x',
+  });
+
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.total, 42, 'total 是全量计数，不是返回条数');
+  assert.equal(result.entries.length, 2);
+  assert.deepEqual(calls.read, [['ops', { lines: 3, beforeSeq: 5, ctx: 'c1', client: 'cli#x' }]], '翻页与过滤参数必须原样透传（工具层不自己过滤，避免两套口径）');
+});
+
+test('browser_observe action=replay：能重放 evaluate 条目（白名单键名与 ops action 一致）', async () => {
+  // ops 的 action 枚举是 navigate|click|setValue|evaluate|screenshot|type|daemon（契约 §2.15 L345）——
+  // 白名单必须认 evaluate；早先映射表里写成 eval，会把 evaluate 条目误判成「非白名单」。
+  const { service, calls } = fakeObserveService();
+  const tools = await buildToolTable(service);
+  const result = await tools.find((tool) => tool.name === 'browser_observe').run({ action: 'replay', kind: 'ops', seq: 7 });
+
+  assert.equal(result.ok, true, `evaluate 条目应可重放：${JSON.stringify(result)}`);
+  assert.equal(result.replayed, true);
+  assert.equal(result.action, 'evaluate');
+  assert.equal(calls.pageEvaluate.length, 1, '应真的调了一次 page.evaluate');
+  assert.equal(calls.pageEvaluate[0][1].script, 'const a = 1; '.repeat(40) + 'return a;', '重放要复原记账时的入参');
+});
+
+test('browser_observe action=replay：拒绝白名单外动作时把可重放清单写进 hint', async () => {
+  const { service } = fakeObserveService();
+  const tools = await buildToolTable(service);
+  // 用 screenshot 条目验证拒绝路径：改成让 entry 返回 screenshot
+  service.observe.entry = async () => ({ seq: 8, action: 'screenshot', input: { format: 'png' }, ctx: 'c1' });
+  const refused = await tools.find((tool) => tool.name === 'browser_observe').run({ action: 'replay', kind: 'ops', seq: 8 });
+
+  assert.equal(refused.ok, false);
+  assert.equal(refused.error.code, 'BROWSER_TARGET_INVALID');
+  assert.match(String(refused.error.hint ?? ''), /navigate/, `白名单应写进 hint，实际 hint=${JSON.stringify(refused.error.hint)}`);
+  assert.match(String(refused.error.hint ?? ''), /evaluate/, 'hint 里要列出 evaluate（契约的 allowlist 用这个名字）');
+});
+
 // ── 传输 ──
 
 /**
@@ -553,6 +643,21 @@ async function retryOnTransport(work, attempts = 2) {
   }
 }
 
+
+/**
+ * 本地 http origin：cookie 必须挂在真实 http origin 上才写得进（about:blank 是 opaque origin，写不进）。
+ * 回环 + 随机端口，不碰外网。
+ */
+async function startLocalOrigin() {
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><meta charset="utf-8"><title>shell-isolation</title><p>ok</p>');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  return { url: `http://127.0.0.1:${port}/`, close: () => new Promise((resolve) => server.close(() => resolve())) };
+}
+
 /** 等到条件满足或超时（超时抛错，避免测试静默挂死）。 */
 async function waitFor(predicate, timeoutMs = 15000, label = '条件') {
   const deadline = Date.now() + timeoutMs;
@@ -650,7 +755,60 @@ test('--http 传输：缺少或错误 Bearer token 时返回 401', async () => {
 
 // ── 与守护进程的关系 ──
 
-test.todo('两个 MCP 壳同时连着同一守护进程时，各自上下文与 cookie 互不干扰');
+test('两个 MCP 壳同时连着同一守护进程时，各自上下文与 cookie 互不干扰', { timeout: 180_000 }, async (t) => {
+  // 跨进程断言：起两个独立的 stdio 壳，共享同一个 MCP_BROWSER_ROOT ⇒ 连同一个守护进程。
+  // 为什么必须两个进程：同一个壳内开两个 ctx 只能证明「上下文隔离」，证明不了「壳间隔离」——
+  // 后者要验的是「两个客户端各自连同一个守护时，不会共用 cookie 罐」。
+  if (!(await detectKernelOrSkip(t))) return;
+  await retryOnTransport(async () => {
+    const root = makeRoot('mcp-browser-two-shells-');
+    const shellA = spawnShell({ root, tag: 'A' });
+    const shellB = spawnShell({ root, tag: 'B' });
+    const origin = await startLocalOrigin();
+
+    try {
+      // ── 壳 A：开自己的上下文并写 cookie ──
+      const openedA = await toolCall(shellA, 'browser_open', { url: origin.url });
+      assert.equal(openedA.ok, true, `壳 A 开页面失败：${JSON.stringify(openedA)}`);
+      const writtenA = await toolCall(shellA, 'browser_eval', { script: "document.cookie = 'sid=a-secret; path=/'" });
+      assert.equal(writtenA.ok, true, `壳 A 写 cookie 失败：${JSON.stringify(writtenA)}`);
+      const readA = await toolCall(shellA, 'browser_eval', { script: 'document.cookie' });
+      assert.match(String(readA.value ?? ''), /sid=a-secret/, `壳 A 自己应能读到：${JSON.stringify(readA.value)}`);
+
+      // ── 壳 B：开自己的上下文，读不到 A 的 cookie ──
+      const openedB = await toolCall(shellB, 'browser_open', { url: origin.url });
+      assert.equal(openedB.ok, true, `壳 B 开页面失败：${JSON.stringify(openedB)}`);
+      const readB = await toolCall(shellB, 'browser_eval', { script: 'document.cookie' });
+      assert.equal(String(readB.value ?? ''), '', `壳 B 不该看到壳 A 的 cookie，实际：${JSON.stringify(readB.value)}`);
+
+      // ── 反向：B 写自己的，A 仍只见自己的 ──
+      const writtenB = await toolCall(shellB, 'browser_eval', { script: "document.cookie = 'sid=b-secret; path=/'" });
+      assert.equal(writtenB.ok, true, `壳 B 写 cookie 失败：${JSON.stringify(writtenB)}`);
+      const readB2 = await toolCall(shellB, 'browser_eval', { script: 'document.cookie' });
+      assert.match(String(readB2.value ?? ''), /sid=b-secret/, '壳 B 应读到自己的 cookie');
+      const readA2 = await toolCall(shellA, 'browser_eval', { script: 'document.cookie' });
+      assert.match(String(readA2.value ?? ''), /sid=a-secret/, `壳 A 仍应看到自己的 cookie：${JSON.stringify(readA2.value)}`);
+      assert.ok(!String(readA2.value ?? '').includes('b-secret'), `壳 A 不该看到壳 B 的 cookie：${JSON.stringify(readA2.value)}`);
+
+      // ── 连接计数：两个壳各占一条 = 2（最终一致，必须轮询）──
+      await waitForConnections(shellA, 2, 40_000);
+      await waitForConnections(shellB, 2, 40_000);
+      const both = await toolCall(shellB, 'browser_status', { action: 'state' });
+      assert.equal(both.daemon.connections, 2, '两个壳各持一条 CDP 连接，应为 2');
+
+      // ── 关掉 A，B 看到的计数回落到 1 ──
+      const exitA = await endShell(shellA);
+      assert.equal(exitA.code, 0, `壳 A 应正常退出，实际 ${JSON.stringify(exitA)}`);
+      const after = await waitForConnections(shellB, 1, 40_000);
+      assert.equal(after, 1, '关掉一个壳后连接计数必须回落到 1（不残留）');
+    } finally {
+      await endShell(shellA).catch(() => {});
+      await endShell(shellB).catch(() => {});
+      await stopDaemonFor(root);
+      await origin.close();
+    }
+  });
+});
 test('browser_status 的 connections 计数能反映两个壳各自的连接数', async (t) => {
   if (!(await detectKernelOrSkip(t))) return;
   await retryOnTransport(async () => {

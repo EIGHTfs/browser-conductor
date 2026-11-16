@@ -101,29 +101,32 @@ conductor 的记账曾有**三个写点**：工具层 append（缺 `at`/`client`
 
 如果我按错误的断言验收，成员要么通不过、要么造一个假的唯一 id。**判据**：写跨进程断言前，先确认该 id 的生成位置；看到「进程内」字样就不能跨进程比较。
 
-### 8. bundle patch 的 `id` 撞上 profile 用户层 → 装了但从未加载
+### 8. 宿主日志里没有注册行 ≠ 插件没加载（先查工具面）
 
-**现象**：插件装好了、文件齐全、能 `import`、`apply()` 手动调用也正常注册 7 个工具，但**宿主日志里完全没有注册行**，工具面里也没有那些工具。
+**现象**：插件装好、文件齐全、能 `import`、`apply()` 手动调用也注册 7 个工具，宿主主日志里却完全没有注册行。
 
-**根因**：`cordis.patch.yml` 的 `- insert:` 行 `id`，与 profile 用户层已有的一行撞了：
+**两种可能，必须分开验证**：
+
+1. **真的没加载** —— 组合树里根本没有这一行
+2. **加载了，但跑的是「补丁之前」的旧模块** —— 进程启动早于代码改动时，ESM 已缓存旧模块，新加的日志自然不会出现
+
+**判据**：
+
+- 先查工具面（`cordis_inspect_query` → `Tool.listTools`）：有 `browser_conductor__*` 就是**已加载**
+- 再比「**进程启动时间 vs 代码提交时间**」：代码更新 → 需要重启才看得到新日志
+- **不要以日志判断功能是否生效**，用工具面 + 真调用验证
+
+本机实例的实际情况：工具面 `browser_conductor__*` 7 个都在、`format:line` 等新文案也在 ⇒ **已加载且在跑较新的代码**，只是注册日志的代码写于进程启动之后（进程 11-16 23:49 启动，日志代码 11-17 06:1x 才写）。
+
+**另一条独立教训（保留观点，但降级为「应避免」而非「必然失败」）**：
+
+bundle patch 的 `- insert:` 行 `id` 与 profile 用户层已有 `id` 重名时，**实测本机未阻止加载**，但会让组合出现两行同 id、排障时严重误导（本轮就误导了一次）。仍应保持唯一——本包用 `browser-conductor-dsh`，`dsh.spec` 已断言钉住。
 
 ```yaml
-# profile 用户层（把本包接到 MCP 客户端）
-- insert:
-    - id: browser-conductor
-      name: '@deepseek-ai/dsh-mcp-client'
-
-# 我们包内的 bundle patch（同一 id）
-- insert:
-    - id: browser-conductor     # ← 撞名，这条被顶掉
-      name: browser-conductor/dsh
+# 反例：两行同 id，谁生效取决于层序，排障时极难判断
+# profile 用户层与包内 bundle patch 都写 id: browser-conductor
 ```
 
-同一个 `id` 只能有一行，后插的被忽略 ⇒ **DSH 壳从未挂载**。
-
-**判据**：**bundle 的 `id` 必须与用户层任何 `id` 都不同**（我们是 `browser-conductor-dsh`）。这也是 `dsh-bundle-patch-must-insert` 那节「bundle 用 insert 后，用户层禁止再 insert 同一 id」的反向陷阱——两边都 insert 同 id 同样会挂。
-
-**断言钉住**：`dsh.spec` 里断言 patch 的 `id` 必须是 `browser-conductor-dsh`，禁止裸 `browser-conductor`。
 
 ### 9. 同一个目录有两种绝对拼写 → 相对软链在不同拼写下解析到不同位置
 

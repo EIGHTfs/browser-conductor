@@ -203,6 +203,9 @@ test("patch 采用顶层 `- insert:` 新建 loader 行（不是覆盖已有行�
   const meaningful = text.split('\n').filter((line) => line.trim().length > 0 && !line.trim().startsWith('#'));
   assert.ok(meaningful[0].startsWith('- insert:'), `patch 顶层必须以 - insert: 开头（否则市场会报 patch target not found），实际首行：${meaningful[0]}`);
   assert.match(text, /name:\s*browser-conductor\/dsh/, 'name 必须指向本包的 DSH 入口（main 是库入口，不是 cordis 插件）');
+  // id 必须与"把本包接到 MCP 客户端"的那条 loader 行区分开（那条历史上占用 browser-conductor）
+  assert.match(text, /id:\s*browser-conductor-dsh/, 'patch 行的 id 必须是 browser-conductor-dsh（不能与 MCP 客户端那条重名）');
+  assert.doesNotMatch(text, /id:\s*browser-conductor\s*$/m, 'id 不能是裸 browser-conductor（会与 MCP 客户端行重名）');
   // 反例：顶层裸 `- id:` 属于"覆盖已有行"，基座没有该 id 时会失败
   assert.doesNotMatch(meaningful[0], /^- id:/, '顶层不能是裸 - id:（那是覆盖已有行）');
 });

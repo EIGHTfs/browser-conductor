@@ -1165,7 +1165,9 @@ test('ops 条目结构化：setValue 不丢值、click 记坐标、tab 不为 nu
 });
 
 
-test.todo('页面真实渲染');   // 来源: verify-daemon.mjs:L272 —— 由 page.spec 的 L3 用例覆盖（snapshot/read）
+// 「页面真实渲染」原本是这里的一条 todo（来源 verify-daemon.mjs:L272），
+// 但它测的是页面渲染本身 —— 已由 page.spec 的 L3 用例覆盖（snapshot/read 在真页面上断言元素与正文）。
+// 保留位置说明而不保留 todo，避免 daemon 层的待办数字虚高、也避免同一件事两处断言。
 
 test('CDP WebSocket 空闲 11s 后仍可用（F20，真正长连接路径）', { skip: L3_SKIP || undefined, timeout: 120_000 }, async () => {
   // 来源: verify-daemon.mjs:L252 —— 代理只解析首个请求头，若把连接当成"用完就收"，

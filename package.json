@@ -1,6 +1,6 @@
 {
   "name": "browser-conductor",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "自托管浏览器能力包：单例 CDP 守护跑在回环 token 代理之后，7 个工具（1 个多步流程 + 6 个读工具），带操作账本与守护生命周期事件。同一套能力出 MCP 与 HTTP 两面。",
   "license": "MIT",
   "repository": {

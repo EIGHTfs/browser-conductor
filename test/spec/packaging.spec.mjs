@@ -15,17 +15,19 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PACKAGE_JSON = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'));
 
-/** 打进包的绝对不该出现的东西：测试、临时删除物、前端源码、备份、DSH 插件补丁。 */
+/** 打进包的绝对不该出现的东西：测试、临时删除物、前端源码、备份。 */
 const FORBIDDEN_PATH_PATTERNS = [
   /^(test|ui|shared|scripts|\.trash|node_modules)\//,
   /\.bak(\.|$)/,
-  /cordis\.patch\.ya?ml$/,
   /\.spec\.mjs$/,
   /\.part$/,
 ];
 
-/** 包里允许出现的顶层条目（与 package.json 的 files 白名单一致）。 */
-const ALLOWED_TOP_LEVEL = new Set(['README.md', 'LICENSE', 'CHANGELOG.md', 'package.json', 'bin', 'lib']);
+/**
+ * 包里允许出现的顶层条目（与 package.json 的 files 白名单一致）。
+ * `cordis.patch.yml` 从 0.0.2 起是**必须在包里**的（本包同时是 DSH bundle），所以它进白名单而不是黑名单。
+ */
+const ALLOWED_TOP_LEVEL = new Set(['README.md', 'LICENSE', 'CHANGELOG.md', 'package.json', 'bin', 'lib', 'cordis.patch.yml']);
 
 let packResult;
 
@@ -39,9 +41,9 @@ before(() => {
   packResult = JSON.parse(raw)[0];
 });
 
-test('package.json 的 files 白名单只含运行必需项', () => {
+test('package.json 的 files 白名单只含运行必需项（含 bundle 的 patch）', () => {
   const files = PACKAGE_JSON.files ?? [];
-  assertDeepEqualSet(files, ['bin', 'lib', 'README.md', 'LICENSE', 'CHANGELOG.md']);
+  assertDeepEqualSet(files, ['bin', 'lib', 'README.md', 'LICENSE', 'CHANGELOG.md', 'cordis.patch.yml']);
 });
 
 test('tarball 里不含 ui/ shared/ test/ scripts/ .trash/ node_modules/', () => {
@@ -58,9 +60,12 @@ test('tarball 里不含 docs/（仓库文档不进包，用户只看 README）',
   assertEmpty(offenders, 'docs/ 是仓库文档，不该随包发布——解释性内容留在仓库，包内只保留 README');
 });
 
-test('tarball 里不含 cordis.patch.yml（主包不是 DSH 插件）', () => {
-  const offenders = packResult.files.map((entry) => entry.path).filter((path) => /cordis\.patch\.ya?ml$/.test(path));
-  assertEmpty(offenders);
+test('tarball 里必须含 cordis.patch.yml（本包同时是 DSH bundle），且是顶层 insert 方言', () => {
+  const found = packResult.files.map((entry) => entry.path).filter((path) => /^cordis\.patch\.ya?ml$/.test(path));
+  assertEqual(found.length, 1, `包里应恰好有 1 个 cordis.patch.yml，实际 ${JSON.stringify(found)}`);
+  const text = readFileSync(join(REPO_ROOT, 'cordis.patch.yml'), 'utf8');
+  const meaningful = text.split('\n').filter((line) => line.trim().length > 0 && !line.trim().startsWith('#'));
+  assertEqual(meaningful[0].trim().startsWith('- insert:'), true, `patch 顶层必须是 - insert:，实际首行：${meaningful[0]}`);
 });
 
 test('tarball 里不含测试夹具、临时文件或 .bak 备份', () => {

@@ -1,5 +1,18 @@
 # 版本记录
 
+## [0.0.2] — 2026-11-16
+
+### 新增
+
+- **DSH 命令壳**：7 个工具直接注册进 DSH 工具面，名字 `browser_conductor__{conductor,status,snapshot,a11y,read,observe,auth}`，**不经过 MCP client**；新增 `exports["./dsh"]`、`cordis.patch.yml`（顶层 `- insert:` 新建 loader 行）、`dsh.bundle.patch` 声明
+- 打包：`cordis.patch.yml` 进 `files`，可直接作为 bundle 安装
+
+### 修正
+
+- `bin` 只暴露 `browser-conductor` 一个命令（0.0.1 误带 `mcp-browser` 别名与内部工具 `browsersvc`）
+- `docs/` 不进包：仓库文档不随包分发，包内只保留 README
+- **卡死页面自动重建**：`recoverWedgedPage` 之前"在真死页面上永远触发不到"（`newCDPSession` 会无限挂住），已补外层 deadline 并用延迟死循环真实复现验证（0.0.1 的「造不出稳定死页面」限制解除）
+
 ## [0.0.1] — 2026-11-16
 
 首个可用版本。两份协议面、16 个工具、真浏览器验证通过。

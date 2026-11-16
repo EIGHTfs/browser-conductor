@@ -1,0 +1,12 @@
+# DSH bundle patch（第三方 bundle 标准写法）
+#
+# 两条实测踩过的坑，改这个文件前先读：
+#   1) **必须顶层 `- insert:`** —— 只写 `- id: xxx` 是「覆盖已有 loader 行」，
+#      基座没有该 id 时市场会报 `patch target not found`。
+#   2) `name` 是本包的入口说明符。本包 `main` 是库入口（buildToolTable），**不是 cordis 插件**，
+#      所以这里用子路径 `browser-conductor/dsh`（由 package.json 的 exports["./dsh"] 解析到
+#      lib/dsh/index.mjs，那里才有 apply/inject）。若直接写包名，加载到的是库入口，装上也挂不起来。
+- insert:
+    - id: browser-conductor
+      name: browser-conductor/dsh
+      config: {}

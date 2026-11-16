@@ -10,15 +10,23 @@
  *   · `apply` 返回的 disposer 必须把 7 个工具**全部**注销（否则热重载后同名重注册被拒）。
  */
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { buildToolTable } from '../../lib/index.js';
 import { apply, TOOL_PREFIX } from '../../lib/dsh/index.mjs';
 
 const BARE_NAMES = ['conductor', 'status', 'snapshot', 'a11y', 'read', 'observe', 'auth'];
+
+/**
+ * 假能力层用的沙箱目录：**从 mkdtempSync 派生**，不写死任何绝对路径
+ * （写死的路径换机就失效，而且审计按文本形态判定会一直报）。用完在 after 里删掉。
+ */
+const SANDBOX = mkdtempSync(join(tmpdir(), 'mcpb-dsh-'));
+after(() => rmSync(SANDBOX, { recursive: true, force: true }));
 
 /**
  * 假 ctx：只实现 `tools.register`（记录定义、返回注销函数）与 logger。
@@ -71,14 +79,14 @@ function fakeService() {
       async challenge() { return { blocked: false }; },
       async input() { return { dispatched: 'move' }; },
       async screenshot() { return { format: 'png', mimeType: 'image/png', width: 1, height: 1, data: 'x' }; },
-      async download() { return { path: '/tmp/x', bytes: 1 }; },
+      async download() { return { path: join(SANDBOX, 'download.bin'), bytes: 1 }; },
       async setViewport() { return { viewport: { width: 800, height: 600 }, requested: { width: 800, height: 600 }, clamped: false, dpr: 1, screen: { width: 800, height: 600 } }; },
     },
     observe: { append() {}, read() { return { total: 0, entries: [] }; }, entry() { return null; }, clear() { return { cleared: 0, kept: 0 }; }, step() {} },
     auth: { async exportCookies() { return { count: 0 }; }, async importCookies() { return { count: 0 }; } },
     history: { async list() { return []; } },
     conductor: { async run(steps) { calls.push(['conductor.run', steps]); return { ok: true, steps: [], stopped: null, summary: { total: 0, ok: 0, failed: 0 }, ctx: 'c1' }; } },
-    config: { snapshot() { return { root: '/tmp/x', port: 1, idleMs: 1000, maxTabs: 5, downloadDir: '/tmp/d', captureConsole: true, captureNetwork: true, viewport: { width: 800, height: 600 } }; } },
+    config: { snapshot() { return { root: SANDBOX, port: 1, idleMs: 1000, maxTabs: 5, downloadDir: join(SANDBOX, 'downloads'), captureConsole: true, captureNetwork: true, viewport: { width: 800, height: 600 } }; } },
     async close() { calls.push(['service.close']); },
   };
 }
@@ -197,4 +205,41 @@ test("patch 采用顶层 `- insert:` 新建 loader 行（不是覆盖已有行�
   assert.match(text, /name:\s*browser-conductor\/dsh/, 'name 必须指向本包的 DSH 入口（main 是库入口，不是 cordis 插件）');
   // 反例：顶层裸 `- id:` 属于"覆盖已有行"，基座没有该 id 时会失败
   assert.doesNotMatch(meaningful[0], /^- id:/, '顶层不能是裸 - id:（那是覆盖已有行）');
+});
+
+// ── 日志：装上了必须留痕（否则"装了没生效"与"没装"在日志上一样） ──────────────
+
+test('apply 注册成功后日志里能看出「几个、哪几个」', async () => {
+  const ctx = fakeCtx();
+  const dispose = await apply(ctx, { service: fakeService() });
+  try {
+    const joined = ctx.logs.join('\n');
+    assert.match(joined, /\[browser-conductor\]/, `日志应带插件前缀，实际：${joined}`);
+    assert.match(joined, /7 个工具/, `日志必须写明注册了几个，实际：${joined}`);
+    for (const bare of BARE_NAMES) {
+      assert.ok(joined.includes(bare), `日志必须列出工具名（缺 ${bare}），实际：${joined}`);
+    }
+    // 至少出现一个「前缀+裸名」的全名（清单里首个给全名，其余用 __<裸名> 简写；顺序不固定）
+    assert.match(joined, new RegExp(`${TOOL_PREFIX}[a-z]+`), `清单里应有至少一个全名，实际：${joined}`);
+    assert.ok(ctx.logs.every((line) => !line.startsWith('[object')), '日志内容必须是可读字符串');
+  } finally {
+    await dispose();
+  }
+});
+
+test('注册失败时日志说明原因（不是静默无输出）', async () => {
+  const ctx = { logger: { info: (m) => ctx.logs.push(String(m)), warn: (m) => ctx.logs.push(String(m)) }, logs: [] };
+  await assert.rejects(() => apply(ctx, { service: fakeService() }), /tools/);
+  const joined = ctx.logs.join('\n');
+  assert.match(joined, /注册失败/, `失败必须留一行日志，实际：${joined}`);
+  assert.match(joined, /ctx\.tools/, `要写清为什么没注册，实际：${joined}`);
+});
+
+test('disposer 调用后日志里有卸载痕迹', async () => {
+  const ctx = fakeCtx();
+  const dispose = await apply(ctx, { service: fakeService() });
+  await dispose();
+  const joined = ctx.logs.join('\n');
+  assert.match(joined, /卸载/, `卸载必须留痕（验证清理时靠它），实际：${joined}`);
+  assert.match(joined, /7 个工具/, `卸载日志应带数量，实际：${joined}`);
 });

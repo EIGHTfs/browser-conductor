@@ -49,6 +49,20 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9333/api/v1/state
 
 客户端形态不限：协议一致即可，不做形态分支。默认只绑回环；要接远程客户端需显式放开监听并自备 TLS 反代。
 
+## 在 DSH 里直接用
+
+```bash
+dsh plugin add browser-conductor
+```
+
+工具名 `browser_conductor__{conductor,status,snapshot,a11y,read,observe,auth}`，不经 MCP client。
+
+```bash
+browser_conductor__conductor  steps=[{"action":"open","url":"https://example.com"}]
+browser_conductor__status     action=state
+browser_conductor__read       mode=extract selector="div.card" fields={"title":".t","href":"a@href"}
+```
+
 ## 运行内核
 
 需要 chrome-headless-shell（或 Chrome/Chromium）。探测顺序：环境变量 → 配置文件 → 从 node 安装位置推导 → `PATH`。不可用时启动报错并给出安装建议，不降级。

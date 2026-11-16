@@ -8,8 +8,7 @@
     "node": ">=20"
   },
   "bin": {
-    "browser-conductor": "bin/mcp-browser.mjs",
-    "mcp-browser": "bin/mcp-browser.mjs"
+    "browser-conductor": "bin/mcp-browser.mjs"
   },
   "main": "./lib/index.js",
   "exports": {

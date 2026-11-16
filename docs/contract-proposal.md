@@ -104,7 +104,7 @@ parameters: {
 **`viewport`（顶层，可选）**：
 - 语义：**在任何 step 之前**设一次（等价于 `status{action:'setViewport'}`），作用于本批次所有 step
 - 无 ctx 时**先挂起**，等第一步 `open` 产出 ctx 后补设 —— 所以「先设分辨率再开页面」一次调用就能做完
-- 返回值的顶层加 `viewport: { width, height, clamped }`；**省略时不出现该键**（向后兼容）
+- 返回值的顶层加 `viewport: { width, height, clamped }`；**省略时不出现该键**
 - **不提供 `set_viewport` 这个 step action** —— viewport 是上下文级动作，不混进 step 白名单
 - 夹取必须复用 `lib/core/session/viewport.mjs` 的同一份具名常量，**不允许在 conductor 里另写一份**
 

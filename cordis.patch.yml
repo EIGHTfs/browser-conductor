@@ -6,7 +6,11 @@
 #   2) `name` 是本包的入口说明符。本包 `main` 是库入口（buildToolTable），**不是 cordis 插件**，
 #      所以这里用子路径 `browser-conductor/dsh`（由 package.json 的 exports["./dsh"] 解析到
 #      lib/dsh/index.mjs，那里才有 apply/inject）。若直接写包名，加载到的是库入口，装上也挂不起来。
+#   3) **id 不能与 profile 用户层重复**。用户层通常已经用一个 insert 行把 MCP 客户端
+#      挂成同一个名字（`id: browser-conductor` + `name: @deepseek-ai/dsh-mcp-client`）；
+#      这里再用同一个 id 就是 duplicate-id 双挂（其中一条被顶掉）。
+#      所以本包的 loader 行用 `browser-conductor-dsh`，与 MCP 面那个 id 区分开。
 - insert:
-    - id: browser-conductor
+    - id: browser-conductor-dsh
       name: browser-conductor/dsh
       config: {}

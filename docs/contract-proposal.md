@@ -328,6 +328,25 @@ properties: {
 }
 ```
 
+**`target` 的定位口径（`click` / `type` / `set_value` / `hover` 共用，必须一致）**
+
+`target.by` 支持 `css` / `text` / `xpath`。其中 **`by: 'text'` 是「多路候选」，按固定顺序逐条尝试，命中即返回**：
+
+| 顺序 | 策略 | 说明 |
+|---|---|---|
+| 1 | 可见文本（精确） | `getByText(value, { exact: true })` |
+| 2 | **`aria-label`** | `[aria-label="<value>"]` |
+| 3 | 关联 label | `getByLabel(value, { exact: true })` |
+| 4 | placeholder | `getByPlaceholder(value, { exact: true })` |
+| 5 | title | `getByTitle(value, { exact: true })` |
+| 6 | 可见文本（包含） | `getByText(value)` —— 宽匹配，最后兜底 |
+
+**顺序理由**：精确优先于宽匹配；结构化属性优先于文本包含（避免误命中）。
+
+**为什么必须是列表而不是单一策略**：`snapshot` / `a11y` 返回的 `label` 是从 `aria-label → placeholder → title → value → 可见文本` 依次取的。如果定位只认可见文本，就会出现「快照告诉你有个元素叫 X，你说点 X 却点不到」——图标按钮（文本在 `aria-label` 里、可见文本为空）是必踩的坑（实测 P0）。
+
+**改这一处时必须同时改快照的 label 口径**，否则同样的缺陷会再犯。
+
 **`timeoutMs` 默认 10000**（原 30000）：点错选择器时要干等半分钟，而这段时间页面往往已经被其他客户端或守护重启改掉了。需要更长的等待时显式传值。
 
 **选择器没命中时的报错必须带现场信息**（不能只回一句超时）：

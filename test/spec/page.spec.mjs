@@ -592,6 +592,124 @@ test('click by text 触发页面行为', needsBrowser, async () => {
   });
 });
 
+// ── 按文本定位的多路口径（P0：aria-label 图标按钮点不到） ──────────────────
+//
+// 真问题不是"少了某个 API"，而是**口径不一致**：snapshot/a11y 的 label 从
+// aria-label / placeholder / title / value / 可见文本 依次取，但定位只认可见文本。
+// 于是"快照说这里有个叫 X 的元素"、"你说点 X"却点不到。
+
+/** 在页面上注入两个图标按钮：只有 aria-label，可见文本为空。 */
+const ARIA_FIXTURE = `
+  const mk = (id, label, effect) => {
+    const b = document.createElement('button');
+    b.id = id; b.setAttribute('aria-label', label);
+    b.textContent = '';
+    b.addEventListener('click', () => { document.body.setAttribute('data-clicked', effect); });
+    document.body.appendChild(b);
+  };
+  mk('icon-a', '模型库（显示/隐藏左栏）', 'icon-a');
+  const plain = document.createElement('button');
+  plain.id = 'plain-a'; plain.textContent = '模型库';
+  plain.addEventListener('click', () => { document.body.setAttribute('data-clicked', 'plain-a'); });
+  document.body.appendChild(plain);
+  return 1;
+`;
+
+test('按文本定位能命中只有 aria-label 的图标按钮（回归用例）', { ...needsBrowser, timeout: 60_000 }, async () => {
+  await withPage(async ({ ctx }) => {
+    const api = page(ctx);
+    await api.evaluate({ ctx }, { script: ARIA_FIXTURE });
+    // 可见文本为空：老实现（只查 getByText）会在这里报 TARGET_NOT_FOUND
+    const clicked = await api.click({ ctx }, { target: { by: 'text', value: '模型库（显示/隐藏左栏）' } });
+    assert.equal(clicked.clicked, true, JSON.stringify(clicked));
+    const effect = await api.evaluate({ ctx }, { script: "return document.body.getAttribute('data-clicked');" });
+    assert.equal(effect.value, 'icon-a', `应点到 aria-label 那个按钮，实际命中 ${effect.value}`);
+  });
+});
+
+test('按文本定位不误匹配：完整文本只命中 aria-label 精确匹配的那个', { ...needsBrowser, timeout: 60_000 }, async () => {
+  await withPage(async ({ ctx }) => {
+    const api = page(ctx);
+    await api.evaluate({ ctx }, { script: ARIA_FIXTURE });
+    // 同时存在「模型库」与「模型库（显示/隐藏左栏）」：传完整文本必须只命中后者
+    await api.click({ ctx }, { target: { by: 'text', value: '模型库（显示/隐藏左栏）' } });
+    const first = await api.evaluate({ ctx }, { script: "return document.body.getAttribute('data-clicked');" });
+    assert.equal(first.value, 'icon-a', `完整文本应命中 aria-label 精确匹配项，实际 ${first.value}`);
+
+    // 反向：只给「模型库」时必须命中可见文本那个，不能因为宽匹配先撞上 aria-label 的长名字
+    await api.click({ ctx }, { target: { by: 'text', value: '模型库' } });
+    const second = await api.evaluate({ ctx }, { script: "return document.body.getAttribute('data-clicked');" });
+    assert.equal(second.value, 'plain-a', `短文本应命中可见文本精确匹配项，实际 ${second.value}`);
+  });
+});
+
+test('原有行为不变：纯可见文本按钮仍能按文本点中', { ...needsBrowser, timeout: 60_000 }, async () => {
+  await withPage(async ({ ctx }) => {
+    // fixture 自带的 #btn 可见文本是「点击我」，且点击会改标题
+    await page(ctx).click({ ctx }, { target: { by: 'text', value: '点击我' } });
+    const title = await page(ctx).evaluate({ ctx }, { script: 'return document.getElementById("head").textContent;' });
+    assert.equal(title.value, '已点击', `纯可见文本按钮应仍可点中，实际标题=${title.value}`);
+  });
+});
+
+test('优先级固定：可见文本精确 先于 aria-label', { ...needsBrowser, timeout: 60_000 }, async () => {
+  await withPage(async ({ ctx }) => {
+    const api = page(ctx);
+    await api.evaluate({ ctx }, {
+      script: `
+        const byText = document.createElement('button');
+        byText.id = 'prio-text'; byText.textContent = 'PRIO';
+        byText.addEventListener('click', () => document.body.setAttribute('data-clicked', 'by-text'));
+        document.body.appendChild(byText);
+        const byAria = document.createElement('button');
+        byAria.id = 'prio-aria'; byAria.setAttribute('aria-label', 'PRIO'); byAria.textContent = '';
+        byAria.addEventListener('click', () => document.body.setAttribute('data-clicked', 'by-aria'));
+        document.body.appendChild(byAria);
+        return 1;`,
+    });
+    await api.click({ ctx }, { target: { by: 'text', value: 'PRIO' } });
+    const hit = await api.evaluate({ ctx }, { script: "return document.body.getAttribute('data-clicked');" });
+    // 口径写死：**可见文本精确匹配优先**（步骤 1 在 aria-label 之前），避免宽匹配误命中
+    assert.equal(hit.value, 'by-text', `优先级应为"可见文本精确 > aria-label"，实际命中 ${hit.value}`);
+  });
+});
+
+test('多路匹配同样惠及 type / set_value（按标签或占位符定位）', { ...needsBrowser, timeout: 60_000 }, async () => {
+  await withPage(async ({ ctx }) => {
+    const api = page(ctx);
+    await api.evaluate({ ctx }, {
+      script: `
+        const labelled = document.createElement('label');
+        labelled.setAttribute('for', 'labelled-input');
+        labelled.textContent = '按标签定位的输入框';
+        const input = document.createElement('input');
+        input.id = 'labelled-input';
+        document.body.appendChild(labelled);
+        document.body.appendChild(input);
+        return 1;`,
+    });
+    // type 走同一套 locate：按关联 label 应能定位到输入框
+    await api.type({ ctx }, { target: { by: 'text', value: '按标签定位的输入框' }, text: 'hello' });
+    const typed = await api.evaluate({ ctx }, { script: "return document.getElementById('labelled-input').value;" });
+    assert.equal(typed.value, 'hello', `type 应能按关联 label 定位，实际 value=${typed.value}`);
+  });
+});
+
+test('定位失败时仍带 interactiveCount 与 hint（原有行为不变）', { ...needsBrowser, timeout: 60_000 }, async () => {
+  await withPage(async ({ ctx }) => {
+    await assert.rejects(
+      () => page(ctx).click({ ctx }, { target: { by: 'text', value: '这个元素不存在-xyz' }, timeoutMs: 2_000 }),
+      (error) => {
+        assert.equal(error.code, 'BROWSER_TARGET_NOT_FOUND');
+        assert.equal(typeof error.context?.interactiveCount, 'number', '必须带可交互元素数');
+        assert.ok(error.context.interactiveCount > 0);
+        assert.ok(typeof error.hint === 'string' && error.hint.length > 0, '必须带 hint');
+        return true;
+      },
+    );
+  });
+});
+
 test('type 写入输入框', needsBrowser, async () => {
   await withPage(async ({ ctx }) => {
     await page(ctx).type({ ctx }, { target: { by: 'css', value: '#q' }, text: '输入中' });

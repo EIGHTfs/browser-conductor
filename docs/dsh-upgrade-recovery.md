@@ -91,7 +91,7 @@ node -e "console.log(require('$P/node_modules/@deepseek-ai/dsh-mcp-client/packag
 
 ### 4. 重启生效
 
-插件重新加载才生效（`dsh-restart-gate`：重启需用户同意）。
+插件重新加载才生效（重启前需人工确认，规则见 `dsh-restart-gate`）。
 
 重启后验证：
 

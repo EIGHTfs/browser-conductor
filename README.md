@@ -73,9 +73,39 @@ browser_conductor__status     action=state
 browser_conductor__read       mode=extract selector="div.card" fields={"title":".t","href":"a@href"}
 ```
 
+### DSH 面怎么配 root / 内核 / 端口
+
+DSH 面跑在**宿主进程内**，不经过 MCP client 的子进程，所以下一节那套 `MCP_BROWSER_*` 环境变量对这张面**不生效**；它只认 profile 里本模块的 `config.config`：
+
+```yaml
+- id: browser-conductor-dsh
+  config:
+    config:
+      root: <dataRoot>/browser-service
+      port: 9333
+      kernel: <chromeDir>/chrome-headless-shell
+      downloadDir: <dataRoot>/browser-service/Downloads
+```
+
+键名与 `lib/core/config.mjs` 的 `resolveConfig` 一致：`root` / `port` / `kernel` / `wrapper` / `downloadDir` / `userDataDir` / `viewport` / `maxTabs` / `idleMs`。不配则用默认：`root` 落到 `$XDG_RUNTIME_DIR/mcp-browser` 或系统临时目录，内核按探测顺序找。
+
+几个会踩的点：
+
+- **默认 root 下探不到内核就起不来**，症状是首次调用报 `BROWSER_DAEMON_DOWN`（守护进程提前退出）。此时看 `<root>/service.log` 尾部，或直接看错误详情里附的日志尾行。
+- **两张面要共用同一个守护**，就得把 `root` 与 `port` 指向同一个值；各配各的 root 会各自起一个守护抢同一端口。
+- 内核所在的库目录需要 `LD_LIBRARY_PATH` 时，用 `wrapper` 写一个注入环境变量的脚本再 exec 内核，比指望宿主进程的 env 可靠。
+
+自查一行：
+
+```bash
+browser_conductor__status action=state   # kernelKind 为空 = 没配到内核；port 为 null = 守护没起来
+```
+
 ## 运行内核
 
 需要 chrome-headless-shell（或 Chrome/Chromium）。探测顺序：环境变量 → 配置文件 → 从 node 安装位置推导 → `PATH`。不可用时启动报错并给出安装建议，不降级。
+
+本节的环境变量作用于 **MCP 面（stdio 子进程）**；DSH 面见上一节 `config.config`。
 
 ```bash
 export MCP_BROWSER_CHROME=/path/to/chrome-headless-shell   # 指定内核

@@ -1,5 +1,18 @@
 # 版本记录
 
+## [0.0.3] — 2026-11-23
+
+### 修正
+
+- **覆盖配置不推导内核**（`createService`）：覆盖项原先在 `resolveConfig()` 之后 spread 合并，`wrapper` / `kernel` 只写进字段，`kernelKind` / `kernelSource` 的推导被整段跳过——表现为「配了 wrapper 仍报内核未探测到、守护起不来」。改为把覆盖项走 `resolveConfig` 的 cli 通道，推导恢复（验证：`daemon.status().kernelKind = wrapper`）。
+- **守护启动失败不吐真因**（`startDaemon`）：失败时只报 `守护进程提前退出（exit 1）`，真正原因（缺内核 / 缺共享库 / 端口被占）只在 `service.log` 里。现在读日志尾行、脱敏后放进错误 hint；脱敏同时修掉「路径紧跟中文冒号时不生效」的漏网写法。
+
+### 新增
+
+- **部署自检** `npm run selfcheck`（`scripts/selfcheck.mjs`）：检查包入口可加载 / 内核可执行 / root 可写 / 端口归属，未通过项给出可照做的修法，退出码 0-1 可直接进 CI。
+- **DSH 面配置文档**：README 补「DSH 面怎么配 root / 内核 / 端口」——说明 DSH 面读不到 MCP 子进程那套环境变量、只能用 `config.config`，并列出三个会踩的点。
+- **注册日志带生效配置**：DSH 壳注册时打印 root / 内核 / 端口 / 守护状态；失败时补三段自查顺序，避免「装上了但没生效」只能翻文档。
+
 ## [0.0.2] — 2026-11-16
 
 ### 新增

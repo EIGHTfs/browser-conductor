@@ -50,7 +50,8 @@
     "fonts:plan": "node lib/shared/fetch-cjk-fonts.mjs --langs sc,jp --dry-run",
     "test:spec": "node --test test/spec/*.spec.mjs",
     "spec:import": "node scripts/import-legacy-spec.mjs",
-    "spec:count": "node scripts/spec-count.mjs"
+    "spec:count": "node scripts/spec-count.mjs",
+    "selfcheck": "node scripts/selfcheck.mjs"
   },
   "peerDependencies": {
     "playwright-core": ">=1.40.0"

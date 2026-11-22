@@ -118,7 +118,10 @@ export MCP_BROWSER_PORT=9333                              # 代理端口
 ```bash
 npm test          # 默认并行（无内核时最快）
 npm run test:l3   # 串行，带内核跑 L3 必须用这个
+npm run selfcheck # 部署自检：包入口 / 内核可执行 / root 可写 / 端口归属
 ```
+
+`npm run selfcheck` 用于「装上了但用不了」：逐项检查并给出可照做的修法，全通过退出码 0，有失败项退出码 1。可带 `--root` / `--kernel` / `--port` 覆盖。
 
 L3 用例需要真内核；未检测到内核时自动跳过并说明原因。
 

@@ -132,3 +132,49 @@ grep "disabling profile plugin row" "$N/DeepSeekHarness-NAS.log" | wc -l   # 应
 | 看到 `browser 相关进程: 0` 就以为守护坏了 | 守护是**懒启动**，没调用就不起。真正的问题是工具根本没注册（行被禁） |
 | 查旧数据目录（`<旧版本>/.dsh`）的配置 | 升级建的是**新目录**，旧目录的配置不会再被读 |
 | 以为「装了就在」 | 装（文件在 `local-plugins/`）+ 登记（`bundles`）≠ **加载成功**（还要过版本检查） |
+
+## 八、项目目录改名后软链断掉（2026-11-25 实际发生）
+
+**现象**：插件页显示 `未运行 · 包不可用`，原因为：
+
+```
+dsh: cannot resolve profile bundle "browser-conductor" from the dsh installation
+or <profile>; run 'dsh plugin --profile web install' if its dependency is not installed
+```
+
+**根因（不是「修过又坏」，是改名漏了一处）**：
+
+| 位置 | 内容 | 状态 |
+|---|---|---|
+| `profile/package.json` 的 `dependencies` | `link:/.../工作区/<新名>` | ✅ 改名时已改 |
+| `profile/node_modules/<包名>` 软链 | 指向 `工作区/<旧名>` | ❌ 断链（旧目录已不存在） |
+| **`profile/pnpm-lock.yaml`** | 仍写 `link:/.../工作区/<旧名>`（specifier 与 version 两处） | ❌ **没改** |
+
+`pnpm` **以 lockfile 为准**：任何一次 `pnpm install`（包括错误提示里建议的 `dsh plugin install`）都会按 lockfile 把软链"修复"成旧路径 → 刚修好又被改坏。
+
+**判据**：**目录改名后，`package.json` 与 `pnpm-lock.yaml` 必须同时改**。只改 `package.json` 的话，下一次 `pnpm install` 就会把软链改回去。
+
+**修复**：
+
+```bash
+P=<profile 目录>
+cd "$P"
+cp pnpm-lock.yaml "pnpm-lock.yaml.bak.$(date +%s)"          # 备份
+
+# 把 lockfile 里的旧目录名改成新名（specifier 与 version 两处一起）
+# 注意：lockfile 里可能同时存在「绝对路径」与「相对路径」两种写法，两处都要改
+node -e "
+const fs=require('fs');const t=fs.readFileSync('pnpm-lock.yaml','utf8');
+fs.writeFileSync('pnpm-lock.yaml', t.split('工作区/<旧名>').join('工作区/<新名>'));
+"
+
+pnpm install                                                  # 按新 lockfile 重建软链
+readlink -f node_modules/<包名>                               # 必须能解析
+cd "$P" && node -e "import('<包名>/dsh').then(m=>console.log('OK', m.TOOL_PREFIX))"
+```
+
+**防再犯**：
+
+- 改名脚本 / 迁移脚本里，把 `pnpm-lock.yaml` 与 `package.json` **列在同一张清单**上
+- 项目自带自检脚本（`scripts/selfcheck.mjs`）只验证「包入口可加载」，验证不到 profile 侧的软链 —— **profile 侧的检查要单独做**：`readlink -f <profile>/node_modules/<包名>`
+

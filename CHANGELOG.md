@@ -1,5 +1,15 @@
 # 版本记录
 
+## [0.0.5] — 2026-11-27
+
+### 修正
+
+- **DSH 工具结果不再回吐 base64 截图**：不传 `savePath` 时，工具结果里现在给的是落盘后的**文件路径**，而不是几十万字符的 base64。
+  - DSH 的工具结果面不能渲染图片块（`ImageBlock` 需要附件服务引用，当前生产适配器 text-only、只有 user message 可携带图片），原样回吐 base64 等于「AI 看不到图却付全部 token 钱」。
+  - 落盘位置 `<downloadDir>/dsh-screenshots/`，同次调用多张图用序号区分；落盘失败也不回吐 base64，改为给出改用 `savePath` 的提示。
+  - 只在 DSH 壳里处理，MCP 面保持原样（MCP 的 base64 会被协议映射成 `image` content，可正常渲染）。
+- **测试盲区**：`renderToolResult` 原先私有，导致该缺陷在「本机跑一次截图」时看不出来（结果照样是 JSON）。已导出并新增 `test/spec/dsh-render.spec.mjs` 六条断言。
+
 ## [0.0.4] — 2026-11-27
 
 ### 修正

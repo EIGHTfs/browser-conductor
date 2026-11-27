@@ -146,13 +146,35 @@ bundle patch 的 `- insert:` 行 `id` 与 profile 用户层已有 `id` 重名时
 - 或者干脆用**绝对路径**软链，两种拼写都能解析（代价是换目录结构就失效）
 - 报告「断链」前，先 `readlink -f` 两个拼写各测一次
 
-### 10. 改了工作区却忘了同步「安装副本」→ 主实例跑的还是旧配置
+### 10. 交付有**三个面**，发 npm 不是终点
 
-**现象**：工作区的 `cordis.patch.yml` 已改成新的 `id`，但主实例行为没变。
+**现象**：工作区代码改完、测试全绿、npm 也发了，一问「是不是忘同步安装副本了」才发现 `local-plugins/<pkg>/` 还是旧版本（这次是 0.0.5 的功能修复没同步，副本停在 0.0.3）。
 
-**根因**：主实例读的是 `local-plugins/<pkg>/` 里的**副本**，不是工作区。改工作区只影响「从工作区直接跑」的路径（如 stdio 模式下的 `bin/mcp-browser.mjs`）。
+**这条已经犯过两次**（第一次是配置类文件、第二次是功能修复），所以下面不是「注意一下」，而是三面清单。
 
-**判据**：凡是「配置类文件」（patch / manifest / 声明的入口），改完要问一句「**主实例读的是哪一份**」，然后 `diff` 两份确认一致：
+**三个交付面（缺任何一个都不算完成）**：
+
+| 面 | 位置 | 谁读它 | 怎么验证 |
+|---|---|---|---|
+| **1. 工作区源码** | 项目目录 | 开发者、软链模式下的宿主 | 跑测试 |
+| **2. npm 包** | registry | 外部用户 | 匿名 + 空缓存安装 |
+| **3. 主实例安装副本** | `<profile>/local-plugins/<pkg>/` | 宿主（软链断裂时回落到它）、`dsh plugin install` | `diff` 工作区 vs 副本；读副本的 `package.json` 版本 |
+
+**为什么容易漏第 3 面**：软链模式下运行时**实际加载的是工作区代码**（`node_modules/<pkg>` → 工作区，realpath 一致），所以**功能看起来是好的**，副本陈旧不产生任何可见症状 —— 直到软链被重建或断裂，才回落到旧副本，表现为「我明明改了怎么又变回去了」。
+
+**判据（收尾必查）**：
+
 ```bash
-diff <工作区>/cordis.patch.yml <profile>/local-plugins/<pkg>/cordis.patch.yml
+# 版本对齐（最直观）
+node -e "console.log('工作区:', require('<项目>/package.json').version)"
+node -e "console.log('副本  :', require('<profile>/local-plugins/<pkg>/package.json').version)"
+
+# 内容对齐（排除开发文件与历史备份）
+diff -rq <项目> <profile>/local-plugins/<pkg> --exclude=.git --exclude=node_modules --exclude=.trash
 ```
+
+**同步用官方工具，不要手拷**：`sync_plugin`（先 dryRun 看差异，再 `write: true`），它会顺带处理权限（chmod/chown）、可读性、依赖检查，并在 `stale` 里列出「副本有、源码没有」的历史遗留（只报告不删）。
+
+**顺序纪律**：改代码 → 跑测试 → 提交推送 → 发 npm → **同步副本** → 验证三面一致。副本同步放最后，因为它依赖前三步都已定型。
+
+**关于「配置类文件」的旧判据（保留）**：`cordis.patch.yml`、manifest、入口声明这类文件，改完必须问「主实例读的是哪一份」，并 `diff` 两份确认 —— 这类文件不走上面的「软链兜底」，副本错了就是错了。

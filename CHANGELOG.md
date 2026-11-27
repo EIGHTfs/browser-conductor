@@ -1,5 +1,12 @@
 # 版本记录
 
+## [0.0.4] — 2026-11-27
+
+### 修正
+
+- **驱动懒加载失败被永久缓存**（`lib/core/driver/playwright.mjs`）：早先用 `pending ??= loadPlaywright()`，加载失败会把 rejected Promise 永久缓存，之后即使依赖补齐（换 wrapper、装好 `playwright-core`），该进程仍一直报「缺少 playwright-core」，只能重启宿主才能恢复。改为**失败不缓存、成功才缓存**（失败后下次调用重新探测依赖）。
+- **测试盲区**：`loadPlaywright` 是私有硬编码 import，无法 mock，导致上述缺陷在「本机已装依赖」的环境里跑任何功能测试都测不到。`makeApiLoader` 改为可注入 loader 并导出，新增 `test/spec/driver-loader.spec.mjs` 四条断言（含「失败后能恢复」与「成功后只加载一次」）；把实现改回旧写法时该测试 1 条变红，证明门禁有效。
+
 ## [0.0.3] — 2026-11-23
 
 ### 修正

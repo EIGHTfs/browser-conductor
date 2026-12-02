@@ -357,7 +357,7 @@ test('conductor 顶层 viewport：在任何 step 之前设好，且返回里体�
     steps: [{ action: 'open' }, { action: 'eval', script: 'return [window.innerWidth, window.innerHeight];' }],
   });
   assert.equal(clamped.ok, true, JSON.stringify(clamped).slice(0, 300));
-  assert.deepEqual(clamped.viewport, { width: 640, height: 360, clamped: true });
-  assert.deepEqual(clamped.steps[1].result?.value, [640, 360], `越界后实际生效的应是夹取值：${JSON.stringify(clamped.steps[1].result?.value)}`);
+  assert.deepEqual(clamped.viewport, { width: 320, height: 240, clamped: true });
+  assert.deepEqual(clamped.steps[1].result?.value, [320, 240], `越界后实际生效的应是夹取值：${JSON.stringify(clamped.steps[1].result?.value)}`);
   await service.sessions.close(clamped.ctx).catch(() => {});
 });

@@ -31,6 +31,24 @@
 
 `conductor` 的 `steps[].action` 支持 10 种：`open` / `navigate` / `wait` / `click` / `type` / `set_value` / `eval` / `tabs` / `screenshot` / `download`，参数与各自原本的工具一致。
 
+**未知参数会直接报错**（不会静默忽略），并列出该动作允许的参数名。
+
+`screenshot` 的参数（其它动作见 `docs/contract-proposal.md` 第 2 节）：
+
+| 参数 | 说明 |
+|---|---|
+| `format` | `png`（默认）/ `jpeg` |
+| `fullPage` | 整页还是当前视口（默认视口） |
+| `target` | 按元素截图：`{by:'css'\|'text'\|'xpath', value}`；不给则截整页/整视口 |
+| `transparent` | 配合 `target`：把元素圆角之外的像素变透明（输出强制 png） |
+| `redact`（别名 `mask`） | 要打码的目标列表 `[{by, value}]`，截图前临时遮盖、截完还原 |
+| `redactMode` | `blur`（默认，背景模糊）/ `solid`（纯黑色块） |
+| `savePath` | 绝对路径；默认不限制目录 |
+| `restrictSavePath` | 把 `savePath` 限制在下载目录内（不传则按配置，配置默认也不限制） |
+| `maxWidth` / `maxHeight` | 整页截图的等比缩小上限 |
+
+不给 `savePath` 时返回内联 base64；图片较大（>100KB）会附 `hint` 提示改用 `savePath` 只拿路径。
+
 ```jsonc
 { "steps": [
   { "action": "open", "url": "https://example.com" },

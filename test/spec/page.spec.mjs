@@ -874,10 +874,19 @@ test('downloadDir 内的新路径可写入', needsBrowser, async () => {
   });
 });
 
-test('screenshot 拒绝写到下载目录外（反例自证：SAVE_BLOCKED）', needsBrowser, async () => {
+test('savePath 默认允许下载目录外的绝对路径', needsBrowser, async () => {
+  await withPage(async ({ ctx }) => {
+    const outside = join(harness.root, `outside-${Date.now()}.png`);
+    const shot = await page(ctx).screenshot({ ctx }, { savePath: outside });
+    assert.equal(shot.path, outside, '默认不该改写路径');
+    assert.ok(existsSync(outside), '文件应真的写到指定位置');
+  });
+});
+
+test('restrictSavePath: true 时才拒绝越界（反例自证：SAVE_BLOCKED）', needsBrowser, async () => {
   await withPage(async ({ ctx }) => {
     await assert.rejects(
-      () => page(ctx).screenshot({ ctx }, { savePath: join(harness.root, 'outside.png') }),
+      () => page(ctx).screenshot({ ctx }, { savePath: join(harness.root, `blocked-${Date.now()}.png`), restrictSavePath: true }),
       (error) => {
         assert.equal(error.code, 'BROWSER_SAVE_BLOCKED');
         return true;
@@ -1381,7 +1390,7 @@ test('setViewport 返回 requested/dpr/screen（看得出被夹了多少、是�
     const small = await statusTool.run({ action: 'setViewport', width: 100, height: 100, ctx });
     assert.equal(small.clamped, true);
     assert.deepEqual(small.requested, { width: 100, height: 100 }, `requested 必须保留原始请求：${JSON.stringify(small.requested)}`);
-    assert.deepEqual(small.viewport, { width: 640, height: 360 });
+    assert.deepEqual(small.viewport, { width: 320, height: 240 });
 
     // 真生效：页面内复核
     await statusTool.run({ action: 'setViewport', width: 1024, height: 768, ctx });
@@ -1407,14 +1416,14 @@ test('新会话沿用改过的分辨率（设置被记住）', needsBrowser, asy
   });
 });
 
-test('越界分辨率被夹到下限 640×360', needsBrowser, async () => {
+test('越界分辨率被夹到契约下限 320×240', needsBrowser, async () => {
   const tools = await buildToolTable(harness.service);
   const statusTool = tools.find((tool) => tool.name === 'status');
   await withPage(async ({ ctx }) => {
     const clamped = await statusTool.run({ action: 'setViewport', width: 200, height: 100, ctx });
     assert.equal(clamped.ok, true, JSON.stringify(clamped));
     assert.equal(clamped.clamped, true, '越界必须标 clamped:true');
-    assert.deepEqual(clamped.viewport, { width: 640, height: 360 }, `应夹到 640×360，实际 ${JSON.stringify(clamped.viewport)}`);
+    assert.deepEqual(clamped.viewport, { width: 320, height: 240 }, `应夹到 320×240，实际 ${JSON.stringify(clamped.viewport)}`);
     // 上界越界同样要标 clamped（契约已补：上下界越界都置 true）
     const upper = await statusTool.run({ action: 'setViewport', width: 9999, height: 9999, ctx });
     assert.equal(upper.viewport.width, 1920, '宽度上限 1920');

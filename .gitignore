@@ -4,6 +4,9 @@ node_modules/
 dist/
 .DS_Store
 
+# 安全删除的中转站：删东西先进 .trash 可恢复，不该进版本库
+.trash/
+
 # 客户端半边是构建产物（源码在 ui/client-parts/，由 scripts/build-client.mjs 拼接生成）
 ui/client.js
 node_modules.orig/

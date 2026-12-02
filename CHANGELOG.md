@@ -1,5 +1,16 @@
 # 版本记录
 
+## [0.0.6] — 2026-12-02
+
+### 新增
+
+- **按元素截图**：`conductor` 的 `screenshot` 步新增 `target`（`{by:'css'|'text'|'xpath', value}`），裁到元素边界。定位失败直接报错，不退回整页。
+- **圆角透明**：新增 `transparent: true`，把元素圆角之外的像素变成透明。读元素**真实** `border-radius`（百分比按宽高分别换算，支持 `50% / 20%` 椭圆角与四值语法），在页面内用 canvas `roundRect` + `clip` 做遮罩，导出 PNG 保留 alpha。
+  - `omitBackground` 不能替代：它只让默认白底透明，页面/容器有显式背景色时圆角外仍是那个背景色（实测 alpha 仍为 255）。
+  - `format:'jpeg'` + `transparent:true` 会自动改 PNG（JPEG 无 alpha 通道），结果的 `format` 如实回报实际格式。
+  - 元素读不到/遮罩失败时**降级返回原图**，不让这层增强把截图主功能带崩。
+  - 结果新增 `element` / `transparent` / `clip` 三个字段，便于调用方确认实际发生了什么。
+
 ## [0.0.5] — 2026-11-27
 
 ### 修正

@@ -13,4 +13,10 @@
 - insert:
     - id: browser-conductor-dsh
       name: browser-conductor/dsh
+      # 可用配置项（都可省略）：
+      #   syncMcpClient: false
+      #     关掉「启动时把 profile 里的 @deepseek-ai/dsh-mcp-client 对齐到宿主版本」。
+      #     那个包的 peerDependencies 精确锁死宿主核心包版本，宿主一升级它就被整行禁用，
+      #     表现是 MCP 面那套工具全消失、而 DSH 壳照常 —— 很容易被误判成插件坏了。
+      #     默认开启；版本一致时零开销，不一致才异步跑一次 pnpm（不阻塞启动，失败只记日志）。
       config: {}

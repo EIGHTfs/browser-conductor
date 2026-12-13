@@ -91,6 +91,24 @@ browser_conductor__status     action=state
 browser_conductor__read       mode=extract selector="div.card" fields={"title":".t","href":"a@href"}
 ```
 
+### MCP 客户端版本自动跟随
+
+如果 profile 里还有一行用 `@deepseek-ai/dsh-mcp-client` 把本包桥成 MCP 工具，那行会受宿主版本影响：该包的 `peerDependencies` 把宿主核心包**精确锁死**在自己那个版本，宿主一升级它就被整行禁用 —— 表现是 `mcp__browser_conductor__*` 全消失，而 `browser_conductor__*` 照常。
+
+本包在注册完工具后会**异步**检查一次：版本不一致就对该 profile 跑 `pnpm add @deepseek-ai/dsh-mcp-client@<宿主版本>`，改完需要重启才生效。版本一致时立即返回，零开销；失败只记一行日志，不影响插件加载。
+
+```yaml
+# 关掉这个行为（cordis.patch.yml 的 config 里）
+config:
+  syncMcpClient: false
+```
+
+手动同步等价于：
+
+```bash
+cd <profile 目录> && pnpm add @deepseek-ai/dsh-mcp-client@<宿主版本>
+```
+
 ### DSH 面怎么配 root / 内核 / 端口
 
 DSH 面跑在**宿主进程内**，不经过 MCP client 的子进程，所以下一节那套 `MCP_BROWSER_*` 环境变量对这张面**不生效**；它只认 profile 里本模块的 `config.config`：

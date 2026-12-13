@@ -1,5 +1,21 @@
 # 版本记录
 
+## [0.0.9] — 2026-12-13
+
+### 新增
+
+- **MCP 客户端版本自动跟随**（`lib/dsh/sync-mcp-client.mjs`）：注册工具后异步检查 profile 里的 `@deepseek-ai/dsh-mcp-client` 版本是否与宿主一致，不一致就 `pnpm add ...@<宿主版本>`。该包的 `peerDependencies` 精确锁死十余个宿主核心包，宿主一升级就被整行禁用（表现：`mcp__browser_conductor__*` 全消失、`browser_conductor__*` 照常）。只在版本不一致时动手、只动这一个包、加锁防并发、失败只记日志不阻塞启动。可用 `config.syncMcpClient: false` 关掉。
+
+### 修正
+
+- **CLI 从 DSH 的 mcp.json 反查服务 root**（`lib/core/config.mjs`）：宿主按 `$DSH_HOME/mcp.json` 里的 env 拉起守护进程，普通 shell 里的 CLI 拿不到那份 env，原先按临时目录推导会指向空目录、永远报「未运行」。新增反查 `mcpServers.*.env.MCP_BROWSER_ROOT`，推导顺序为：显式 env → mcp.json → `<DSH_HOME>/mcp-browser-service` → XDG → 系统临时目录；配置损坏静默退回，不让 CLI 崩。
+
+### 测试
+
+- 新增 `test/spec/sync-mcp-client.spec.mjs`（15 条，含门禁自证）
+- 新增 `test/spec/config-root.spec.mjs`（12 条，含门禁自证）
+- 全量（带 L3）：362 tests / 361 pass / 0 fail / 1 todo
+
 ## [0.0.8] — 2026-12-02
 
 ### 变更

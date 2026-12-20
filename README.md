@@ -109,6 +109,17 @@ config:
 cd <profile 目录> && pnpm add @deepseek-ai/dsh-mcp-client@<宿主版本>
 ```
 
+
+### 升级 DSH 后自动修配置
+
+DSH 升级会新建 `<版本>/.dsh` 目录，但 profile 配置里写死的旧版本路径不会自动更新 —— 表现是「每次升级都要重新配置浏览器服务」。用随包分发的脚本一次修好：
+
+```bash
+node scripts/fix-profile-paths.mjs           # 检查，报告要改几处
+node scripts/fix-profile-paths.mjs --apply   # 真改（自动备份）
+```
+
+脚本从宿主 node 路径推导当前版本，只替换浏览器相关行里的旧版本目录，不动其它插件（如 sub2api）的路径；幂等，改过再跑显示 0 处。改完需要重启 DSH 才生效。
 ### DSH 面怎么配 root / 内核 / 端口
 
 DSH 面跑在**宿主进程内**，不经过 MCP client 的子进程，所以下一节那套 `MCP_BROWSER_*` 环境变量对这张面**不生效**；它只认 profile 里本模块的 `config.config`：

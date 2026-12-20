@@ -1,5 +1,16 @@
 # 版本记录
 
+## [0.0.10] — 2026-12-20
+
+### 新增
+
+- **升级 DSH 后自动修配置**（`scripts/fix-profile-paths.mjs`）：从宿主 node 路径动态推导当前版本，把 profile 配置（`mcp.json` + `cordis.patch.yml`）里写死的旧版本路径（浏览器相关的 `MCP_BROWSER_ROOT` / `MCP_BROWSER_DOWNLOAD_DIR` / `root` / `wrapper` / `downloadDir`）改成当前版本。只改浏览器相关行，不动其它插件（如 sub2api）的路径；幂等；`--apply` 才真改并自动备份。默认只检查。9 条单测。
+
+### 变更
+
+- npm 包 `files` 加 `scripts/`，让修复脚本随包分发。
+
+## [0.0.9] — 2026-12-13
 ## [0.0.9] — 2026-12-13
 
 ### 新增

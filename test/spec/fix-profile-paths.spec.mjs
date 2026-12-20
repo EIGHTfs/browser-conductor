@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { derivePaths, rewriteVersionPaths, findConfigFiles } from '../../scripts/fix-profile-paths.mjs';
+import { derivePaths, rewriteVersionPaths, findConfigFiles } from '../../lib/shared/profile-paths.mjs';
 
 /** 造一个假的 DSH 安装根：<tmp>/bin/node + package.json(version)。 */
 function makeInstallRoot(version, appName = 'DeepSeekHarness-NAS') {

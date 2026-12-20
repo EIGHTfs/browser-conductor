@@ -1,5 +1,17 @@
 # 版本记录
 
+## [0.1.0] — 2026-12-20
+
+### 新增
+
+- **启动时自愈 profile 配置**（`lib/dsh/self-heal-config.mjs`）：DSH 壳注册工具后异步检查 profile 里的旧版本路径（`mcp.json` 的 `MCP_BROWSER_*` 与 `cordis.patch.yml` 的浏览器字段），版本不一致就自动修、留备份。解决「每次升级 DSH 都要重新配置浏览器服务」。可用 `config.selfHealConfig: false` 关掉；测试环境永不跑；失败只记日志不影响注册。4 条单测。
+- **`scripts/fix-profile-paths.mjs`**：手动检查/修复入口（不进 npm 包，在仓库里跑），实现抽到 `lib/shared/profile-paths.mjs` 供自愈模块复用。
+
+### 说明
+
+- `package.json` 的 `files` 白名单保持不变（scripts/ 不进包），避免测试断言与包体约定冲突。
+
+## [0.0.10] — 2026-12-20
 ## [0.0.10] — 2026-12-20
 
 ### 新增

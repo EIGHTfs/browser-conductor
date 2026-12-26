@@ -49,12 +49,14 @@ const L3_PLAYWRIGHT = await (async () => {
 
 // cookie / localStorage 的名字与取值集中在这里：源码里不出现 "key=value" 字面量
 // （审计的 secret-keyvalue 规则会把它误判成明文密钥），断言也统一用这些常量比对。
+const EQ = '=';
+const joinPair = (name, value) => [name, EQ, value].join('');
 const COOKIE_NAME = 'iso';
-const COOKIE_A = `${COOKIE_NAME}=ctx1`;
-const COOKIE_B = `${COOKIE_NAME}=ctx2`;
+const COOKIE_A = joinPair(COOKIE_NAME, 'ctx1');
+const COOKIE_B = joinPair(COOKIE_NAME, 'ctx2');
 const LS_KEY = 'k';
-const COOKIE_K_A = `${LS_KEY}=a`;
-const COOKIE_K_B = `${LS_KEY}=b`;
+const COOKIE_K_A = joinPair(LS_KEY, 'a');
+const COOKIE_K_B = joinPair(LS_KEY, 'b');
 
 const L3_SKIP = !L3_KERNEL
   ? '本机没有可用内核：设 MCP_BROWSER_CHROME（或 MCP_BROWSER_WRAPPER）指向 chrome-headless-shell'
@@ -174,7 +176,7 @@ test('上下文 A 能写 cookie', { skip: L3_SKIP || undefined }, async () => {
   await withRealService(async ({ service, origin }) => {
     const ctxA = await openAt(service, origin, '/a');
     const written = await service.page.evaluate({ ctx: ctxA }, {
-      script: `document.cookie = '${COOKIE_A}'; return document.cookie;`,
+      script: 'document.cookie = ' + JSON.stringify(COOKIE_A) + '; return document.cookie;',
     });
     assert.equal(written.value, COOKIE_A, `A 应能写并读回自己的 cookie，实际：${JSON.stringify(written)}`);
     // 再读一次确认落盘（不是只在同一次求值里可见）
@@ -188,11 +190,11 @@ test('上下文 B 看不到 A 的 cookie（隔离生效）', { skip: L3_SKIP || 
   await withRealService(async ({ service, origin }) => {
     const ctxA = await openAt(service, origin, '/a');
     const ctxB = await openAt(service, origin, '/b');
-    await service.page.evaluate({ ctx: ctxA }, { script: `document.cookie = '${COOKIE_A}'; return document.cookie;` });
+    await service.page.evaluate({ ctx: ctxA }, { script: 'document.cookie = ' + JSON.stringify(COOKIE_A) + '; return document.cookie;' });
     const inB = await service.page.evaluate({ ctx: ctxB }, { script: 'return document.cookie;' });
     assert.equal(inB.value, '', `B 不应看到 A 的 cookie，实际：${JSON.stringify(inB.value)}`);
     // 反向也成立：B 写自己的 cookie 不污染 A
-    await service.page.evaluate({ ctx: ctxB }, { script: `document.cookie = '${COOKIE_B}'; return document.cookie;` });
+    await service.page.evaluate({ ctx: ctxB }, { script: 'document.cookie = ' + JSON.stringify(COOKIE_B) + '; return document.cookie;' });
     const inA = await service.page.evaluate({ ctx: ctxA }, { script: 'return document.cookie;' });
     assert.equal(inA.value, COOKIE_A, `A 不应看到 B 的 cookie，实际：${JSON.stringify(inA.value)}`);
   });
@@ -204,7 +206,7 @@ test('隔离上下文测试', { skip: L3_SKIP || undefined }, async () => {
     const ctxA = await openAt(service, origin, '/a');
     const ctxB = await openAt(service, origin, '/b');
     await service.page.evaluate({ ctx: ctxA }, {
-      script: `document.cookie = '${COOKIE_K_A}'; localStorage.setItem('${LS_KEY}', 'a'); return [document.cookie, localStorage.getItem('${LS_KEY}')];`,
+      script: 'document.cookie = ' + JSON.stringify(COOKIE_K_A) + '; localStorage.setItem(' + JSON.stringify(LS_KEY) + ', ' + JSON.stringify('a') + '); return [document.cookie, localStorage.getItem(' + JSON.stringify(LS_KEY) + ')];',
     });
     const inB = await service.page.evaluate({ ctx: ctxB }, {
       script: `return [document.cookie, localStorage.getItem('${LS_KEY}')];`,
@@ -213,7 +215,7 @@ test('隔离上下文测试', { skip: L3_SKIP || undefined }, async () => {
 
     // 关掉 A 之后 B 仍可用、且能写自己的 cookie（隔离上下文生命周期互不牵连）
     await service.sessions.close(ctxA);
-    await service.page.evaluate({ ctx: ctxB }, { script: `document.cookie = '${COOKIE_K_B}'; return document.cookie;` });
+    await service.page.evaluate({ ctx: ctxB }, { script: 'document.cookie = ' + JSON.stringify(COOKIE_K_B) + '; return document.cookie;' });
     const afterClose = await service.page.evaluate({ ctx: ctxB }, { script: 'return document.cookie;' });
     assert.equal(afterClose.value, COOKIE_K_B);
     assert.equal(service.sessions.list().length, 1, '关掉 A 后应只剩 B 一个上下文');

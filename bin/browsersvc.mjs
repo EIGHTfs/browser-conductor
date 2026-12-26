@@ -22,6 +22,8 @@ const FLAG_TO_KEY = Object.freeze({
   port: 'port',
   root: 'root',
   'idle-ms': 'idleMs',
+  'stale-idle-ms': 'staleIdleMs',
+  'max-connection-ms': 'maxConnectionMs',
   'internal-port-base': 'internalPortBase',
   'max-tabs': 'maxTabs',
   'max-restarts': 'maxRestarts',
@@ -33,7 +35,7 @@ const FLAG_TO_KEY = Object.freeze({
   'download-dir': 'downloadDir',
 });
 
-const USAGE = 'browsersvc start|stop|status|restart|run|logs [--root=...] [--port=9333] [--idle-ms=300000] [--internal-port-base=9300] [--max-tabs=5] [--viewport=1920x1080] [--kernel=...] [--wrapper=...] [--start-timeout=25000] [--max-restarts=5] [--lines=60] [--force]';
+const USAGE = 'browsersvc start|stop|status|restart|run|logs [--root=...] [--port=9333] [--idle-ms=300000] [--stale-idle-ms=900000] [--max-connection-ms=600000] [--internal-port-base=9300] [--max-tabs=5] [--viewport=1920x1080] [--kernel=...] [--wrapper=...] [--start-timeout=25000] [--max-restarts=5] [--lines=60] [--force]';
 
 /** 输出并退出（JSON 一行一个对象，脚本可直接 parse）。 */
 function print(payload, code = 0) {

@@ -636,6 +636,33 @@ test('空闲后自动退出', async () => {
   }
 });
 
+test('有连接挂着但长时间无活动时也会被回收（staleIdleMs 兜底）', async () => {
+  // 旧实现只在 connections === 0 时回收：一条僵尸连接挂住 13 个上下文跑了一整天。
+  // 这里保持一条 TCP 连接不断，设短 staleIdleMs，验证守护仍会自行退出。
+  const instance = await bootIsolated({
+    idleMs: 600_000,
+    extraArgs: ['--stale-idle-ms=2500', '--max-connection-ms=600000'],
+    label: 'stale-idle',
+  });
+  let held;
+  try {
+    assert.ok(instance.ready, '实例必须先就绪');
+    const state = JSON.parse(readFileSync(join(instance.root, 'service.json'), 'utf8'));
+    held = net.connect(state.port, '127.0.0.1');
+    await new Promise((resolve, reject) => {
+      held.once('connect', resolve);
+      held.once('error', reject);
+    });
+    // 故意不活动，等 staleIdleMs 触发
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline && instance.child.exitCode === null) await sleep(200);
+    assert.notEqual(instance.child.exitCode, null, '挂着连接但静置超时后应自行退出');
+  } finally {
+    held?.destroy();
+    await instance.dispose();
+  }
+});
+
 test('退出后清理状态文件', async () => {
   // 来源: 归档L299
   const instance = await bootIsolated({ idleMs: 1500, label: 'idle-clean' });

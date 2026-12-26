@@ -1,5 +1,16 @@
 # 版本记录
 
+## [0.1.1] — 2026-12-27
+
+### 修正
+
+- **僵尸连接钉住守护导致 CPU 长期空转**：旧实现只在 `connections === 0` 时回收（`idleMs`），只要有一条半开/僵尸连接挂住，哪怕所有上下文无人使用、已运行一天多也不会退出。实测 13 个上下文 + 1 条连接跑了一天，chrome 子进程空转 80%+。
+  - `proxy` 层新增单条连接最大寿命 `maxConnectionMs`（默认 10 分钟），到点主动收连接；
+  - `supervisor` 空闲回收新增 `staleIdleMs` 兜底（默认 15 分钟）：连接数非 0 但长时间无工具活动也回收，停止原因 `idle-stale` 映射为 `idle-timeout`；
+  - 两者均可通过 CLI / env / 配置文件覆盖，CLI 新增 `--stale-idle-ms` / `--max-connection-ms`。
+- 测试：新增 `test/spec/idle-reclaim.spec.mjs`（3 条）与 `daemon.spec` 端到端用例（保持一条 TCP 连接不断、静置 2.5s 后守护自行退出）。全量 379 tests / 378 pass / 0 fail。
+
+## [0.1.0] — 2026-12-20
 ## [0.1.0] — 2026-12-20
 
 ### 新增

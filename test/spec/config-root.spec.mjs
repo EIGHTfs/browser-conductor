@@ -10,6 +10,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { parseNumber, resolveConfig } from '../../lib/core/config.mjs';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -147,4 +148,15 @@ test('回归：显式 root 与 mcp.json 冲突时以显式为准', () => {
   } finally {
     rmSync(dshHome, { recursive: true, force: true });
   }
+});
+
+
+test("启动参数：viewport 越界自愈夹取，绝不拒绝启动", () => {
+  assert.equal(resolveConfig({ viewport: "390x844" }).viewportWidth, 390);
+  const small = resolveConfig({ viewport: "100x100" });
+  assert.equal(small.viewportWidth, 320);
+  assert.equal(small.viewportHeight, 240);
+  const huge = resolveConfig({ viewport: "99999x1" });
+  assert.equal(huge.viewportWidth, 7680);
+  assert.equal(huge.viewportHeight, 240);
 });
